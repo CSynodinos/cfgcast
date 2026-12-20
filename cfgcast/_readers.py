@@ -3,11 +3,15 @@ One reader per format: a file in, a plain dictionary out. Readers don't know the
 `read_ini`, which needs it to know which values are lists.
 
 A file that isn't valid in its format raises what its parser raises (`json.JSONDecodeError`,
-`tomllib.TOMLDecodeError`, `configparser.Error`, `yaml.YAMLError`); a file whose top level
-isn't a mapping, or an ini file whose sections clash, is a `ValueError`.
+`tomllib.TOMLDecodeError`, `yaml.YAMLError`), the text of the file it holds (`doc`) blanked: only its
+line breaks are kept, so the line and column stay right and a pickled error holds no value. An ini
+file is a `ValueError` that names the file and the line (`app.ini:3: ...`), never the line's text:
+configparser's own error echoes it, and a line without its `=` may be a secret. A file whose top
+level isn't a mapping, an ini file whose sections clash, and a file nested too deeply for the parser
+(`app.toml: nested too deeply to be read`, where it would be a `RecursionError`) are `ValueError`s.
 """
-from typing import Any, Literal, get_type_hints
-from ._hints import is_list, keys_of, section_of, split_list
+from typing import Any, Literal, get_args, get_type_hints
+from ._hints import is_dict, is_list, keys_of, members, section_of, split_list
 import collections.abc
 import configparser
 import io
@@ -69,11 +73,23 @@ def text_of(file: str | os.PathLike[str], cfg_type: str) -> str:
 
 
 def parse_json(text: str, file: str | os.PathLike[str]) -> RawConfigData:
-    return _mapping(json.loads(text), file)
+    try:
+        return _mapping(json.loads(text), file)
+    except json.JSONDecodeError as error:
+        _blank_doc(error)
+        raise
+    except RecursionError:                                          # the C parser's "Stack overflow"
+        raise _too_deep(file) from None
 
 
 def parse_toml(text: str, file: str | os.PathLike[str]) -> RawConfigData:
-    return tomllib.loads(text)                                      # a TOML document is always a table
+    try:
+        return tomllib.loads(text)                                  # a TOML document is always a table
+    except tomllib.TOMLDecodeError as error:
+        _blank_doc(error)
+        raise
+    except RecursionError:
+        raise _too_deep(file) from None
 
 
 def parse_ini(text: str, file: str | os.PathLike[str], schema: type | None = None) -> RawConfigData:
@@ -81,7 +97,14 @@ def parse_ini(text: str, file: str | os.PathLike[str], schema: type | None = Non
     #* are not copied into the others (they are the top-level keys).
     parser = configparser.ConfigParser(interpolation = None, default_section = "\0no default\0", strict = True)
     parser.optionxform = str                                        # type: ignore[assignment,method-assign]  # keys as written
-    parser.read_string(text, source = os.fspath(file))
+    refused: str | None = None
+    try:
+        parser.read_string(text, source = os.fspath(file))
+    except configparser.Error as error:
+        refused = _ini_refusal(error, file)
+    if refused is not None:
+        #* Raised out of the except: configparser's error (the line's text) is not even its __context__.
+        raise ValueError(refused)
     data: RawConfigData = {}
     for section in parser.sections():
         values = dict(parser.items(section, raw = True))
@@ -107,15 +130,59 @@ def parse_ini(text: str, file: str | os.PathLike[str], schema: type | None = Non
 
 def parse_yaml(text: str, file: str | os.PathLike[str]) -> RawConfigData:
     yaml, loader = yaml_loader()
+    #* A stream, not the text: PyYAML's error then has no snippet of the line (which may be a value), only its place.
     stream = io.StringIO(text)
     stream.name = os.fspath(file)                                   # type: ignore[misc]  # what PyYAML names in an error
-    return _mapping(yaml.load(stream, Loader = loader), file, empty_is_none = True)
+    try:
+        data = yaml.load(stream, Loader = loader)
+    except RecursionError:
+        raise _too_deep(file) from None
+    return _mapping(data, file, empty_is_none = True)
 
 
 PARSERS: dict[str, collections.abc.Callable[..., RawConfigData]] = {"json": parse_json, "toml": parse_toml, "ini": parse_ini, "yaml": parse_yaml}
 
 
 # ── helpers ─────────────────────────────────────────────────────────────────
+
+def _too_deep(file: str | os.PathLike[str]) -> ValueError:
+    """A file nested deeper than its parser can go (it raised a `RecursionError`)."""
+    return ValueError(f"{os.fspath(file)}: nested too deeply to be read")
+
+
+def _blank_doc(error: Exception) -> None:
+    """
+    The text of the file a parser's error holds (`doc`: JSON's, and TOML's from 3.14) with every character but a
+    line break made a space: its line and column stay right (also those of an unpickled `JSONDecodeError`, worked
+    out from `doc` again), and the error, pickled or looked into, holds no value.
+    """
+    doc = getattr(error, "doc", None)
+    if isinstance(doc, str):
+        error.doc = re.sub(r"[^\r\n]", " ", doc)                      # type: ignore[attr-defined]
+
+
+def _ini_refusal(error: configparser.Error, file: str | os.PathLike[str]) -> str:
+    """
+    What configparser refused, said with the file, the line, and a section or key name where there is one:
+    never the text of a line (configparser's own message echoes it, and a line without its `=` may be a secret).
+    """
+    name = os.fspath(file)
+
+    def at(line: Any) -> str:
+        return f"{name}:{line}" if isinstance(line, int) else name
+
+    if isinstance(error, configparser.MissingSectionHeaderError):
+        return f"{at(error.lineno)}: a line before the first [section] header (the top-level keys go under [DEFAULT])"
+    if isinstance(error, configparser.ParsingError):
+        #* MultilineContinuationError (3.13+) is a ParsingError with a lineno and no list of errors.
+        lines = [line for line, _ in getattr(error, "errors", ())] or [getattr(error, "lineno", None)]
+        also = f" (also line{'s' if len(lines) > 2 else ''} {', '.join(str(line) for line in lines[1:])})" if len(lines) > 1 else ""
+        return f"{at(lines[0])}: not a key = value line, a [section] header or a comment{also}"
+    if isinstance(error, configparser.DuplicateOptionError):
+        return f"{at(error.lineno)}: the key {error.option} is written twice in [{error.section}]"
+    if isinstance(error, configparser.DuplicateSectionError):
+        return f"{at(error.lineno)}: the section [{error.section}] is written twice"
+    return f"{name}: not a valid ini file ({type(error).__name__})"
 
 def _mapping(data: Any, file: str | os.PathLike[str], empty_is_none: bool = False) -> RawConfigData:
     if data is None and empty_is_none:                              # an empty YAML file (a JSON null is no mapping)
@@ -153,8 +220,7 @@ def split_lists(data: RawConfigData, schema: type, file: str | os.PathLike[str],
         hint = hints.get(field.name)
         value, found = data[name], section_of(hint)
         if found is None:
-            if isinstance(value, str) and is_list(hint):
-                data[name] = split_list(value)
+            data[name] = _split_in(value, hint)
             continue
         kind, section = found
         if kind == "one" and isinstance(value, dict):
@@ -168,6 +234,17 @@ def split_lists(data: RawConfigData, schema: type, file: str | os.PathLike[str],
                 f"{os.fspath(file)}: {'.'.join((*path, name))} is a list of sections ({section.__name__}), "
                 f"which ini can't hold: use JSON, TOML or YAML for this configuration"
                 )
+
+
+def _split_in(value: Any, hint: Any) -> Any:
+    """A value of ini as its field wants it: text for a list split, and so for each value of a dictionary (`dict[str, list[str]]`)."""
+    if isinstance(value, str) and is_list(hint):
+        return split_list(value)
+    if isinstance(value, dict) and is_dict(hint):
+        inner = [args[1] for member in members(hint) if len(args := get_args(member)) == 2]
+        if inner:
+            return {key: _split_in(item, inner[0]) for key, item in value.items()}
+    return value
 
 
 _YAML: tuple[Any, Any] | None = None

@@ -638,6 +638,38 @@ def main() -> int:
         assert problem_locs(error) == [["SHOP_DB__PORT", "db", "port"]], error.errors()
         assert "SHOP_DB__PORT: db.port: invalid 'Port'" in str(error), str(error)
 
+    # 10b. a secrets directory, and a list of sections one file per item ------------------------------
+    @check("a secrets directory: a file per key, over the files and under the environment")
+    def _() -> None:
+        secrets = CFGS / "layers" / "secrets"
+        loaded = Layered.load(LAYERS, secrets_dir = secrets)
+        assert loaded.db.user == "svc" and loaded.db.pool.max_size == 80 and loaded.db.host == "db.internal"
+        assert sources_of(loaded)["db.user"] == str(secrets / "db__user")       # README names no field: ignored
+        env = {"SHOP_DB__USER": "root"}
+        assert Layered.load(LAYERS, secrets_dir = secrets, env_prefix = "SHOP_", env = env).db.user == "root"
+
+    parts = CFGS / "fleet_parts"
+
+    @check("section_files: one server per file, in three formats, equal to fleet.json")
+    def _() -> None:
+        loaded = Fleet.load(parts / "fleet.toml", section_files = {"servers": str(parts / "servers" / "*")})
+        assert loaded == fleet, f"differs from fleet.json: {loaded}"
+        sources = sources_of(loaded)
+        assert sources["servers[1].tls.enabled"] == f"{parts / 'servers' / '02-web-2.ini'}:9", sources
+        assert sources["name"] == f"{parts / 'fleet.toml'}:3", sources
+
+    @check("section_files: a problem names the item's file and its line")
+    def _() -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            servers = Path(folder) / "servers"
+            servers.mkdir()
+            for path in (parts / "servers").iterdir():
+                (servers / path.name).write_text(path.read_text().replace("5432", "0"))
+            error = raised(lambda: Fleet.load(parts / "fleet.toml", section_files = {"servers": str(servers / "*")}))
+            json_file = str(servers / "03-db-1.json")
+            assert problem_locs(error) == [[json_file, "servers", 2, "port"], [json_file, "servers", 2, "open_ports", 0]], error.errors()
+            assert f"{json_file}:3: servers[2].port" in str(error), str(error)
+
     # 11. keys that are no Python names -------------------------------------------------------------
     keys = baseline(CFGS / "keys.json", Keys)
 
@@ -685,6 +717,16 @@ def main() -> int:
                 wrong.write_text(path.read_text().replace("10", '"many"', 1))
                 error = raised(lambda: Keys.load(wrong))
                 assert f"{wrong}:{lines[fmt]}: rate-limit.max-size" in str(error), str(error)
+
+        @check(f"keys.{fmt}: a misspelt key says which key was meant, at its line")
+        def _(fmt = fmt) -> None:
+            path = CFGS / f"keys.{fmt}"
+            with tempfile.TemporaryDirectory() as folder:
+                wrong = Path(folder) / f"keys.{fmt}"
+                wrong.write_text(path.read_text().replace("max-size", "max-sise", 1))
+                error = raised(lambda: Keys.load(wrong))
+                said = f"{wrong}:{lines[fmt]}: rate-limit.max-sise: key not in the schema (did you mean 'max-size'?)"
+                assert said in str(error), str(error)
 
     # 13. a template of a schema ------------------------------------------------------------------
     for fmt in ("toml", "yaml", "ini"):

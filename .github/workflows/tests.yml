@@ -1,0 +1,163 @@
+# The test workflow (2026-12-20, as kremy's: ../kremy-cli/.github/workflows/tests.yml, itself enforced's).
+#
+# What it runs:
+#   - tests: Linux and Windows x 3.13, 3.14 and 3.15 (cfgcast needs 3.13+; 3.15 a pre-release, as kremy's: it may fail
+#     without failing the run, and has the suite only, on Linux the rest too), pip install -e ".[dev]" (PyYAML, clitint and
+#     Hypothesis come with dev, so the YAML, the colours and the fuzz tests at their small budget are run). The suite on
+#     Windows (paths, os.replace, the O_EXCL template, line endings); with its coverage on Linux, both versions, sent to
+#     Codecov, which merges them (each side of the one version check, _base._annotated_names, counted where it runs).
+#     On Linux also tests/simulation.py (the owner's "0 failed, 0 skipped"; pytest doesn't run it), mypy on cfgcast,
+#     the build and its twine check (as publish.sh does before an upload), and mkdocs build --strict (so a broken README
+#     anchor fails a pull request, not the deploy of docs.yml).
+#   - no-extras: Linux, 3.14, pip install -e . pytest only (no PyYAML, no clitint, no Hypothesis, no mypy): the suite
+#     with its skips, and tests/test_optional_colours.py where clitint can't be imported.
+#   - free-threaded: 3.14t, Linux and Windows. A step fails the job if the GIL is on once cfgcast, enforced, clitint and
+#     PyYAML are imported (it would then test nothing new), run without PYTHON_GIL and with the warning of an extension
+#     that turns it on as an error: checked by hand on 2026-12-20 with PyYAML 6.0.5, whose C extension keeps it off.
+#     Then the suite with PYTHON_GIL=0 (its soak tests count objects there,
+#     not tracemalloc's bytes: the free-threaded allocator gives freed memory back later).
+#   - fuzz-and-soak: Linux, 3.14, one job per fuzz file and one for the soak, side by side, hard (--fuzz deep,
+#     --soak 5000; about 15 minutes in all), with no Hypothesis database between runs (each checkout is fresh): a failure
+#     prints its smallest case and the blob that replays it. Weekly (the schedule) it runs --fuzz night instead
+#     (100 000 examples a test) and --soak 20000, and is the only job that runs then.
+# A newer push to a branch or a pull request cancels the older run (concurrency).
+# enforced and clitint are installed from PyPI (enforced>=0.5.1, as pyproject says), not from the sibling folders.
+# When it runs: a push to main or dev (the branch a change is tried on before main), a pull request, by hand, and
+# weekly (fuzz-and-soak only).
+name: tests
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1"                      # Mondays, 03:17 UTC: fuzz-and-soak with --fuzz night
+
+permissions:
+  contents: read
+
+#* A newer push to the same branch or pull request cancels the run of the older one.
+concurrency:
+  group: tests-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+jobs:
+  tests:
+    if: github.event_name != 'schedule'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    continue-on-error: ${{ matrix.python-version == '3.15' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.13", "3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          allow-prereleases: ${{ matrix.python-version == '3.15' }}
+      - run: pip install -e ".[dev]"
+
+      - name: Suite
+        if: matrix.os != 'ubuntu-latest' || matrix.python-version == '3.15'
+        run: python -m pytest -q tests
+
+      - name: Suite, with its coverage
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version != '3.15'
+        run: python -m pytest -q tests --cov --cov-report=term --cov-report=xml
+
+      - name: Send the coverage to Codecov
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version != '3.15'
+        uses: codecov/codecov-action@v5
+        with:
+          files: coverage.xml
+          flags: py${{ matrix.python-version }}
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
+
+      - name: The simulation (every file in cfgs/)
+        if: matrix.os == 'ubuntu-latest'
+        run: python tests/simulation.py
+
+      - name: mypy
+        if: matrix.os == 'ubuntu-latest'
+        run: python -m mypy cfgcast
+
+      - name: Build and twine check
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          python -m build
+          python -m twine check --strict dist/*
+
+      - name: The site, strict
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          pip install "mkdocs-material>=9.5,<10"
+          mkdocs build --strict
+
+  no-extras:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: pip install -e . pytest
+
+      - name: Suite, without PyYAML, clitint or Hypothesis
+        run: python -m pytest -q tests -rs
+
+  free-threaded:
+    if: github.event_name != 'schedule'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14t"
+      - run: pip install -e ".[dev]"
+
+      #* Without PYTHON_GIL: with it at 0 an extension that doesn't support free threading leaves the GIL off too
+      #* (a warning only), and this step could never fail. 3.14t starts with the GIL off; the warning is an error here.
+      - name: The GIL is off, and stays off once cfgcast, enforced, clitint and PyYAML are imported
+        run: >-
+          python -W error::RuntimeWarning -c "import cfgcast, enforced, clitint, yaml, yaml._yaml, sys; assert not sys._is_gil_enabled(), 'the GIL is on, so this job would test nothing new'"
+
+      - name: Suite
+        env:
+          PYTHON_GIL: "0"
+        run: python -m pytest -q tests
+
+  fuzz-and-soak:
+    runs-on: ubuntu-latest
+    #* One job a file, side by side: deep takes about 15 minutes in all; night is about 20 times the fuzzing of deep,
+    #* and one job for all of it would come near GitHub's six-hour ceiling.
+    timeout-minutes: ${{ github.event_name == 'schedule' && 355 || 60 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [round_trip, load, secrets, layers, templates, locate, soak]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: pip install -e ".[dev]"
+
+      - name: ${{ matrix.part }}, deep
+        if: github.event_name != 'schedule'
+        run: python -m pytest -q tests/test_${{ matrix.part == 'soak' && 'soak' || format('fuzz_{0}', matrix.part) }}.py -m "fuzz or soak" --fuzz deep --soak 5000
+
+      - name: ${{ matrix.part }}, night (weekly)
+        if: github.event_name == 'schedule'
+        run: python -m pytest -q tests/test_${{ matrix.part == 'soak' && 'soak' || format('fuzz_{0}', matrix.part) }}.py -m "fuzz or soak" --fuzz night --soak 20000

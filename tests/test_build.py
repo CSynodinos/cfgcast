@@ -128,6 +128,47 @@ def test_an_unknown_key_of_a_strict_schema_holds_no_value():
     assert "input" not in error.errors()[0] and "hunter2" not in error.json()
 
 
+# ── did you mean ────────────────────────────────────────────────────────────
+
+def test_an_unknown_key_near_a_key_of_its_level_suggests_it():
+    error = _error(App, {"name": "shop", "db": {"hots": "h", "password": "pw", "prot": 5}})
+    found = {tuple(p["loc"][1:]): p for p in error.errors()}
+    assert found[("db", "hots")]["msg"] == "key not in the schema (did you mean 'host'?)"
+    assert found[("db", "hots")]["ctx"] == {"schema": "Db", "suggestion": "host"}
+    assert found[("db", "prot")]["ctx"]["suggestion"] == "port" and "input" not in found[("db", "prot")]
+    assert "    db.prot: key not in the schema (did you mean 'port'?)" in str(error)
+    assert found[("db", "host")]["type"] == "missing"               # still said: the suggestion is a hint, not a fix
+
+
+def test_a_suggestion_ignores_case_and_only_names_a_key_not_given():
+    error = _error(App, {**GOOD, "Cache": None, "nmae": "x"})
+    found = {tuple(p["loc"][1:]): p for p in error.errors()}
+    assert found[("Cache",)]["ctx"]["suggestion"] == "cache"
+    assert found[("nmae",)]["ctx"] == {"schema": "App"}             # name is there already: nothing to suggest
+    assert found[("nmae",)]["msg"] == "key not in the schema"
+
+
+def test_a_suggestion_is_a_key_of_the_same_level_and_only_a_near_one():
+    error = _error(App, {**GOOD, "pool": {}, "extra": 1, "hosts": 1})
+    assert all("suggestion" not in p["ctx"] and "did you mean" not in p["msg"] for p in error.errors())
+
+
+def test_a_secret_near_miss_shows_the_key_and_never_the_value():
+    error = _error(App, {"name": "shop", "db": {"host": "h", "pasword": "hunter2"}})
+    found = {tuple(p["loc"][1:]): p for p in error.errors()}
+    assert found[("db", "pasword")]["ctx"]["suggestion"] == "password" and "input" not in found[("db", "pasword")]
+    assert "hunter2" not in str(error) and "hunter2" not in error.json() and "hunter2" not in repr(error)
+
+
+def test_an_ignored_key_near_a_key_says_it_in_the_warning():
+    with pytest.warns(ConfigWarning) as caught:
+        error = _error(Loose, {"name": "x", "db": {"password": "p", "hots": "h"}})
+    warning = caught[0].message
+    assert str(warning) == f"1 unknown key ignored in app.toml for Loose ({LOOSE_AT}):\n    -> db.hots (did you mean 'host'?)"
+    assert warning.errors()[0]["ctx"] == {"schema": "Db", "suggestion": "host"}
+    assert _locs(error) == [["app.toml", "db", "host"]]             # hots ignored explains host missing
+
+
 # ── what it reports ─────────────────────────────────────────────────────────
 
 def test_unknown_missing_and_wrong_keys_with_their_paths():

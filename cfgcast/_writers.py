@@ -21,7 +21,9 @@ own literals, YAML as a bare timestamp (a `time` quoted: YAML has none), JSON an
 which coercion reads. A `time` with an offset is ISO text in TOML too (TOML's time has no offset).
 
 `None`: JSON and YAML write `null`; TOML and ini have no null, so the key is left out, and
-loading the file gives the field its code default (the same where that default is `None`).
+loading the file gives the field its code default. So `write` and `to_text` refuse (`refuse_lost`,
+before anything is made) a `None` whose field has no default, or a default other than `None`: that
+file wouldn't load, or would load another value. A section of `None`s is still written, an empty table.
 """
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -31,8 +33,11 @@ from typing import Any, Callable
 from uuid import UUID
 from enforced import dispatch
 from enforced.data_types import SecretStr
-from ._errors import MASK
+from ._errors import MASK, _where
+from ._hints import hints_of, key_of, section_of
 from ._readers import CfgType, RawConfigData
+from dataclasses import MISSING
+import dataclasses
 import functools
 import json
 import math
@@ -88,6 +93,65 @@ def yaml_text(data: RawConfigData, *, mask: bool = False) -> str:
     space around it, `: `, ` #`, a special character first): other readers in a workflow get the string too.
     """
     return _yaml_dump(_plain(data, mask))
+
+
+#* What a format can't say, for each schema: TOML and ini have no null, and ini no list of sections.
+_NO_NULL = {"toml": "TOML", "ini": "ini"}
+
+
+def refuse_lost(obj: Any, cfg_type: str) -> None:
+    """
+    A `ValueError`, naming the key, for what the file of a configuration `obj` would not give back, which only
+    its schema tells (a writer is handed plain data): in TOML and ini a `None` where loading wouldn't give `None`
+    (a required `x: T | None`, a default other than `None`), the key being left out; in ini a list of sections,
+    empty or not. `write` and `to_text` call it before anything is made, so both refuse the same, first.
+    """
+    if cfg_type in _NO_NULL:
+        _refuse_lost(obj, cfg_type, ())
+
+
+def _refuse_lost(obj: Any, cfg_type: str, path: tuple[Any, ...]) -> None:
+    schema = type(obj)
+    hints = hints_of(schema)
+    for field_ in dataclasses.fields(obj):
+        if not field_.init:
+            continue
+        key = key_of(schema, field_)
+        value, where = getattr(obj, field_.name), _where((*path, key), False)
+        if value is None and field_.default is not None:
+            given = "the key is required" if field_.default is MISSING and field_.default_factory is MISSING else (
+                "loading would give its default")
+            raise ValueError(
+                f"{where}: {_NO_NULL[cfg_type]} has no null, so a None is left out of the file, and {given}: "
+                f"write JSON or YAML, or give the field a default of None")
+        found = section_of(hints.get(field_.name))
+        if cfg_type == "ini" and found is not None and found[0] in ("list", "tuple") and value is not None:
+            raise ValueError(f"{where}: ini can't hold a list of sections: use JSON, TOML or YAML for this configuration")
+        if _is_section(value):
+            _refuse_lost(value, cfg_type, (*path, key))
+        elif isinstance(value, (list, tuple)):
+            for index, item in enumerate(value):
+                if _is_section(item):
+                    _refuse_lost(item, cfg_type, (*path, key, index))
+        elif isinstance(value, dict):
+            _refuse_lost_in(value, cfg_type, (*path, key))
+
+
+def _refuse_lost_in(value: dict[Any, Any], cfg_type: str, path: tuple[Any, ...]) -> None:
+    """The items of a dictionary (of values, or of sections): a None in one would be left out of the file and lost."""
+    for name, item in value.items():
+        if item is None:
+            raise ValueError(
+                f"{_where((*path, name), False)}: {_NO_NULL[cfg_type]} has no null, so a None is left out of the file, "
+                f"and the key would be lost: write JSON or YAML")
+        if _is_section(item):
+            _refuse_lost(item, cfg_type, (*path, name))
+        elif isinstance(item, dict):
+            _refuse_lost_in(item, cfg_type, (*path, name))
+
+
+def _is_section(value: Any) -> bool:
+    return dataclasses.is_dataclass(value) and not isinstance(value, type)
 
 
 #* The text of each format: `mask = True` writes a secret as the mask (text that is shown), False as its real text (a file).
@@ -265,7 +329,8 @@ def _(node: date | datetime | time) -> str:
 def _save(file: str | os.PathLike[str], text: str, *, new: bool = False) -> None:
     """
     `text` as the whole of `file`, or `file` as it was: written to a temporary file next to it, which
-    then takes its place (`os.replace`: the old file or the new one, never a mixture). With `new`, only
+    then takes its place (`os.replace`: the old file or the new one, never a mixture). The file is synced
+    before it takes the place, and the directory after it (POSIX), so the new file outlasts a power cut. With `new`, only
     where there is no file: the name is taken first with an exclusive create (`FileExistsError` if anything
     is there, also a file made a moment ago), so no file of someone else's is ever replaced.
     """
@@ -276,7 +341,7 @@ def _save(file: str | os.PathLike[str], text: str, *, new: bool = False) -> None
         os.close(os.open(file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))    # raises if the name is taken, a link too
         reserved = True
     try:
-        _replace(file, encoded)
+        directory = _replace(file, encoded)
     except BaseException:
         if reserved:                                                # the empty file this call made: nobody else's
             try:
@@ -284,10 +349,12 @@ def _save(file: str | os.PathLike[str], text: str, *, new: bool = False) -> None
             except OSError:
                 pass
         raise
+    #* After the try: the file is in place, and nothing here (an interrupt either) may remove it.
+    _sync_directory(directory)
 
 
-def _replace(file: str | os.PathLike[str], encoded: bytes) -> None:
-    """`encoded` in a temporary file next to `file`, which then takes its place."""
+def _replace(file: str | os.PathLike[str], encoded: bytes) -> str:
+    """`encoded` in a temporary file next to `file`, which then takes its place; the directory it is in."""
     target = os.path.realpath(file)                                 # a symbolic link stays one: what it points to is replaced
     if os.path.isdir(target):
         raise IsADirectoryError(f"{os.fspath(file)} is a directory: a configuration is written to a file")
@@ -314,6 +381,27 @@ def _replace(file: str | os.PathLike[str], encoded: bytes) -> None:
         except OSError:
             pass
         raise
+    return directory
+
+
+def _sync_directory(directory: str) -> None:
+    """
+    The directory's entry for the new file made lasting (`fsync` of the directory), so a power cut after
+    `os.replace` doesn't bring the old file back. POSIX only: Windows can't open a directory. The file is
+    in place already, so a failure here (a file system that can't) is ignored: the write is not undone.
+    """
+    if os.name == "nt" or not hasattr(os, "O_DIRECTORY"):
+        return
+    try:
+        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return
+    try:
+        os.fsync(descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
 
 
 def _iso(value: Any) -> str:
@@ -379,7 +467,9 @@ def _is_table_array(value: Any) -> bool:
 
 def _toml_table(lines: list[str], table: dict[str, Any], path: tuple[str, ...], *, header: bool, array: bool = False) -> None:
     scalars = [(k, v) for k, v in table.items() if v is not None and not isinstance(v, dict) and not _is_table_array(v)]
-    if header and (scalars or array or not table):                  # a table of tables only needs no header of its own
+    #* A table of tables only needs no header of its own; one of Nones does (an empty table): without it the key is gone.
+    tables_only = bool(table) and all(isinstance(v, dict) or _is_table_array(v) for v in table.values())
+    if header and (array or not tables_only):
         name = ".".join(_toml_key(part) for part in path)
         lines += ["", f"[[{name}]]" if array else f"[{name}]"]
     for key, value in scalars:
@@ -453,9 +543,12 @@ def _ini_section(lines: list[str], name: str, values: dict[str, Any], path: tupl
 
 
 def _ini_sections(lines: list[str], table: dict[str, Any], path: tuple[str, ...]) -> None:
-    for part in path:
+    for depth, part in enumerate(path):
         if "." in part or "]" in part or not part.strip() or part != part.strip():
             raise ValueError(f"{'.'.join(path)}: {part!r} can't be an ini section name")
+        if part.splitlines() != [part]:                             # \n, \r, and what else splitlines takes for one
+            where = ".".join(path[:depth]) or "(the top level)"
+            raise ValueError(f"{where}: {part!r} can't be an ini section name: it has a line break")
     if path == ("DEFAULT",):
         raise ValueError("DEFAULT: a section of that name would be read as the top-level keys")
     values = {key: value for key, value in table.items() if not isinstance(value, dict)}

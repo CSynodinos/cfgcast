@@ -4,6 +4,7 @@ from decimal import Decimal
 from enum import Enum
 from pathlib import Path, PurePosixPath
 from uuid import UUID
+import importlib.util
 import sys
 
 import pytest
@@ -181,6 +182,8 @@ def test_every_format_has_a_writer():
 
 def test_files_end_with_a_newline_and_use_unix_line_ends(tmp_path):
     for fmt in ("json", "toml", "ini", "yaml"):
+        if fmt == "yaml" and importlib.util.find_spec("yaml") is None:      # without PyYAML: the others only
+            continue
         WRITERS[fmt](tmp_path / f"x.{fmt}", {"a": 1, "s": {"b": 2}})
         raw = (tmp_path / f"x.{fmt}").read_bytes()
         assert raw.endswith(b"\n") and b"\r\n" not in raw, fmt
@@ -331,6 +334,46 @@ def test_an_error_while_writing_a_new_file_leaves_nothing(tmp_path, monkeypatch)
     assert list(tmp_path.iterdir()) == []
 
 
+def _recorded_fsyncs(monkeypatch, fail_on_directory: bool = False) -> list[str]:
+    """Each fsync as "file" or "directory", in order; with `fail_on_directory`, the directory's raises."""
+    import os
+    import stat
+    real, done = os.fsync, []
+
+    def fsync(descriptor: int) -> None:
+        kind = "directory" if stat.S_ISDIR(os.fstat(descriptor).st_mode) else "file"
+        done.append(kind)
+        if kind == "directory" and fail_on_directory:
+            raise OSError(22, "Invalid argument")
+        real(descriptor)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    return done
+
+
+@pytest.mark.skipif(__import__("os").name == "nt", reason = "Windows can't open a directory: no directory fsync there")
+def test_the_file_is_synced_before_it_takes_its_place_and_the_directory_after(tmp_path, monkeypatch):
+    done = _recorded_fsyncs(monkeypatch)
+    write_json(tmp_path / "x.json", {"a": 1})
+    assert done == ["file", "directory"] and read_json(tmp_path / "x.json") == {"a": 1}
+
+
+@pytest.mark.skipif(__import__("os").name == "nt", reason = "Windows can't open a directory: no directory fsync there")
+def test_a_directory_fsync_that_fails_doesnt_undo_the_write(tmp_path, monkeypatch):
+    (tmp_path / "x.toml").write_text("old = 1\n")
+    done = _recorded_fsyncs(monkeypatch, fail_on_directory = True)
+    write_toml(tmp_path / "x.toml", {"a": 1})
+    assert done == ["file", "directory"] and read_toml(tmp_path / "x.toml") == {"a": 1} and _temporaries(tmp_path) == []
+
+
+def test_where_a_directory_can_t_be_opened_only_the_file_is_synced(tmp_path, monkeypatch):
+    import os
+    monkeypatch.delattr(os, "O_DIRECTORY", raising = False)         # as on Windows
+    done = _recorded_fsyncs(monkeypatch)
+    write_json(tmp_path / "x.json", {"a": 1})
+    assert done == ["file"] and read_json(tmp_path / "x.json") == {"a": 1}
+
+
 @pytest.mark.skipif(__import__("os").name == "nt", reason = "permission bits are POSIX's")
 def test_a_file_that_was_there_keeps_its_mode_and_a_new_one_follows_the_umask(tmp_path):
     import os
@@ -460,3 +503,58 @@ def test_to_dict_plain_gives_a_duration_as_its_text():
         value: timedelta = timedelta(seconds = 3)
 
     assert to_dict(One(), plain = True) == {"value": "3s"} and to_dict(One()) == {"value": timedelta(seconds = 3)}
+
+
+# ── a None in a dictionary of values (the review of 2026-12-20) ─────────────
+
+def test_a_none_in_a_dictionary_is_refused_by_toml_and_ini_and_nothing_is_written(tmp_path):
+    from cfgcast import Config, field, to_text, write
+
+    class Extra(Config):
+        extra: dict[str, int | None] = field(default_factory = dict)
+
+    class Nested(Config):
+        extra: dict[str, dict[str, int | None]] = field(default_factory = dict)
+
+    for obj, where in ((Extra(extra = {"a": None, "b": 1}), "extra.a"), (Nested(extra = {"x": {"b": 1, "a": None}}), "extra.x.a")):
+        for cfg_type in ("toml", "ini"):
+            with pytest.raises(ValueError, match = "has no null") as caught:
+                to_text(obj, cfg_type)
+            assert where in str(caught.value)
+            directory = tmp_path / f"{type(obj).__name__}_{cfg_type}"
+            directory.mkdir()
+            with pytest.raises(ValueError, match = "has no null") as caught:
+                write(obj, directory / f"x.{cfg_type}")
+            assert where in str(caught.value) and list(directory.iterdir()) == []    # nothing, no temporary file either
+        assert type(obj).load(_written(tmp_path, obj, "json")) == obj
+        if importlib.util.find_spec("yaml") is not None:
+            assert type(obj).load(_written(tmp_path, obj, "yaml")) == obj
+
+
+def _written(tmp_path: Path, obj: object, suffix: str) -> Path:
+    from cfgcast import write
+
+    file = tmp_path / f"{type(obj).__name__}.{suffix}"
+    write(obj, file)
+    return file
+
+
+# ── a write that is interrupted after the file is in place ──────────────────
+
+def test_an_interrupt_while_the_directory_is_synced_leaves_the_new_file_whole(tmp_path, monkeypatch):
+    import cfgcast._writers
+    from cfgcast._writers import _save
+
+    def interrupted(directory: str) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cfgcast._writers, "_sync_directory", interrupted)
+    text = "name = 'new'\n" + "x = 1\n" * 1000
+    file = tmp_path / "app.toml"
+    with pytest.raises(KeyboardInterrupt):
+        _save(file, text, new = True)
+    assert file.read_text(encoding = "utf-8") == text
+    assert [p.name for p in tmp_path.iterdir()] == ["app.toml"]     # no temporary file left either
+    with pytest.raises(KeyboardInterrupt):
+        _save(file, "replaced\n")                                   # a file that was there: the new text, whole
+    assert file.read_text(encoding = "utf-8") == "replaced\n"

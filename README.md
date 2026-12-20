@@ -55,8 +55,8 @@ App(name='shop', db=Database(host='db.internal', port=Port(5432), password=Secre
 - **Every problem at once**, each with its file, line and key path: `app.toml:12: db.port: ...`.
 - **The formats are handled properly.** YAML's `no` stays the string `"no"`, ini gets nesting and lists,
   and written files are quoted so that any reader gets the same values back.
-- **Layers and the environment.** Several files, environment variables, a `.env` file, secrets from files
-  and overrides from the command line. Every problem still names the file or variable its value came from,
+- **Layers and the environment.** Several files, a file per item of a list, environment variables, `.env`
+  files, secrets from files or a secrets directory, and overrides from the command line. Every problem still names the file or variable its value came from,
   and `sources_of(app)` tells you for every value.
 - **Writing and templates.** Write any configuration to any format, and generate a commented template
   of a schema with every key, its default, type and description.
@@ -97,7 +97,7 @@ class Lenient(Config, strict = False, frozen = False):
 | `strict` | `True` | Refuse keys the schema doesn't name. `False` ignores them (with a warning) in this class and every section below it: useful for an older program reading a newer file. See [Unknown keys](#ignored-unknown-keys). |
 | `frozen` | `True` | A configuration can't be changed after it is made. See [Frozen](#frozen). |
 | `env_prefix` | `None` | Read environment variables with this prefix whenever the class is loaded. See [Environment variables](#environment-variables). |
-| `keys` | `None` | `"kebab-case"` writes a field `max_size` as the key `max-size`. See [Keys that aren't Python names](#keys-that-arent-python-names). |
+| `keys` | `None` | `"kebab-case"` writes a field `max_size` as the key `max-size`; a function (`str -> str`) gives each field's key. See [Keys that aren't Python names](#keys-that-arent-python-names). |
 
 Two things are always on:
 
@@ -194,8 +194,23 @@ class Pool(Config, keys = "kebab-case"):    # max_size is the key max-size, clas
 - **The key is what the file has**, and everything to do with files uses it: unknown and missing keys,
   `loc` and messages, `write`, `to_dict` and `from_dict` (so `App.from_dict(to_dict(app)) == app`). The
   attribute keeps its Python name: `pool.max_size`.
-- The field's Python name is not a key: `max_size = 10` in a file is an unknown key.
+- The field's Python name is not a key: `max_size = 10` in a file is an unknown key, and the message says
+  which key to write: `pool.max_size: key not in the schema (the key of this field is 'max-size')`.
 - `keys = "kebab-case"` applies to its own class; a section sets its own. A field's own `key` wins over it.
+- **`keys` can be a function** that takes a field's name and gives its key, for any other style:
+
+  ```python
+  def camel(name: str) -> str:
+      first, *rest = name.split("_")
+      return first + "".join(part.title() for part in rest)
+
+  class Pool(Config, keys = camel):            # max_size is the key maxSize
+      max_size: int = 10
+  ```
+
+  It is asked once per field when the class is defined (not for a field with its own `key`), and what it
+  gives must be text that isn't empty: anything else, or an exception, is a `TypeError` that names the
+  class and the field. It is inherited like `"kebab-case"`.
 - Environment variables can't hold a `-`, so `APP_POOL__MAX_SIZE` is `pool.max-size`.
 - Two fields with the same key are refused with a `TypeError` when the class is defined.
 
@@ -261,7 +276,12 @@ app = App.load("settings.conf", "toml")       # or cfg_type = "toml"
 ```
 
 A file that isn't valid in its format raises what its parser raises (`json.JSONDecodeError`,
-`tomllib.TOMLDecodeError`, `configparser.Error`, `yaml.YAMLError`), and a missing file `FileNotFoundError`.
+`tomllib.TOMLDecodeError`, `yaml.YAMLError`), and a missing file `FileNotFoundError`. The text of the file
+the error holds (`doc`) has every character but a line break blanked: the line and column are right, and the
+error holds none of your values. An ini file that doesn't parse is a `ValueError` naming the file and the line,
+never the line's text (`app.ini:3: not a key = value line, a [section] header or a comment`): a line typed
+without its `=` may be a secret. A file nested deeper than its parser goes is a `ValueError` too
+(`app.toml: nested too deeply to be read`), not a `RecursionError`.
 
 ### Several files, in layers
 
@@ -328,6 +348,11 @@ app = App.load("app.toml", env_prefix = "APP_", env_file = ".env")     # or env_
   `\t`, `\"` and `\\`, and it may span lines). There is no interpolation: `${HOME}` stays that text.
 - A problem names the file and the line: `.env:12: db.port: ...`. A line that isn't `KEY=VALUE` is a
   `ValueError` with the file and line number, never the line's text.
+- **Several files** are read in order, a later one winning: `env_file = [".env", optional(".env.local")]`.
+  Each is a source of its own, so a problem names `.env.local:3`.
+- **The files can be set on the class**, like the prefix (which they need):
+  `class App(Config, env_prefix = "APP_", env_file = [".env", optional(".env.local")])`. A class below it
+  has them too, unless it says its own; `env_file` given to `load` wins over the class's.
 
 ### Secrets from files
 
@@ -346,6 +371,35 @@ APP_DB__PASSWORD_FILE=/run/secrets/db_password
 - Setting both `APP_DB__PASSWORD` and `APP_DB__PASSWORD_FILE` is a `ValueError` naming both. A file that
   isn't there is a `FileNotFoundError` naming the variable. The file's text is never in a message.
 
+### A directory of secrets
+
+Where every secret is a file of one directory, name the directory instead of a variable per key:
+
+```python
+app = App.load("app.toml", secrets_dir = "/run/secrets")       # or secrets_dir = optional("/run/secrets")
+
+class App(Config, secrets_dir = "/run/secrets"):                # or on the class, for every load
+    ...
+```
+
+```text
+/run/secrets/password        -> password
+/run/secrets/db__password    -> db.password
+```
+
+- A file is named as an environment variable without its prefix: `__` separates levels, case is ignored,
+  and `-` in a key is `_`. Its text is the value (UTF-8, one trailing line break removed), read as a
+  variable's is (a list field takes `a, b, c` or a JSON array). This works for any field, not only a `SecretStr`.
+- **A file that names no field is ignored**: the directory holds other things too (Kubernetes keeps
+  `..data` there). A file that names a section is ignored too.
+- **The order**: the files, then the secrets directory, then the `.env` files, then the environment.
+- A problem names the file, never its text: `/run/secrets/db__port: db.port: ...`, and `sources_of` says
+  `"db.password": "/run/secrets/db__password"`. A file that can't be read is the `OSError` of it, a
+  directory where a key's file was expected an `IsADirectoryError`, text that isn't UTF-8 or two files for
+  one key (`db__password` and `DB__PASSWORD`) a `ValueError`: each names the file, never what is in it.
+- The directory must be there, unless it is marked `optional`. A class below one with `secrets_dir` has it
+  too, unless it says its own; `secrets_dir` given to `load` wins over the class's.
+
 ### A section of a bigger file
 
 ```python
@@ -359,6 +413,32 @@ app = App.load("pyproject.toml", section = "tool.myapp")     # the table [tool.m
 - A file without the section is a problem (`tool.myapp: missing section`), reported with every other
   problem of the load, including those of the files that do have it.
 
+### One file per item of a list
+
+A list (or tuple, or dictionary) of sections can be read from a file per item, a server per file:
+
+```python
+class App(Config):
+    name: str
+    servers: list[Server]
+    regions: dict[str, Region] = field(default_factory = dict)
+
+app = App.load("app.toml", section_files = {"servers": "servers/*.toml", "regions": ["eu.yaml", optional("us.yaml")]})
+```
+
+- The key is the field's key path as a file has it (`"cluster.servers"` for a list inside a section). It
+  must be a `list[X]`, `tuple[X, ...]` or `dict[str, X]` of sections; anything else is a `TypeError` naming it.
+- The value is a glob, its files taken **in the order of their names**, or a list of files in its own order
+  (`optional` allowed). A glob that matches nothing gives an empty list; a path without a wildcard is one
+  file, which must be there.
+- **Each file is one item, read whole**, in its own format (by its suffix): ini can hold an item, though
+  not a list of them. `section` doesn't apply to these files. For a dictionary, a file's name without its
+  suffix is the item's key (`eu.yaml` is `regions.eu`); two files with one name are a `ValueError`.
+- **The items replace that key's value from the files.** The order: the files, then `section_files`,
+  then the secrets directory, the `.env` files, the environment and the overrides.
+- A problem names the item's file and its line: `servers/b.toml:3: servers[1].port: ...`, a missing key
+  too (`servers/b.toml: servers[1].host: missing key`), and `sources_of` says `"servers[1].port": "servers/b.toml:3"`.
+
 ### Overrides for one run
 
 ```python
@@ -369,8 +449,8 @@ app = App.load("app.toml", overrides = {"db": {"port": 9090}})                # 
 app = App.load("app.toml", overrides = parse_overrides(sys.argv[1:], App))   # python run.py db.port=9090 debug=true
 ```
 
-- **Overrides go over everything.** The order is: the files, then the `.env` file, then the environment,
-  then the overrides.
+- **Overrides go over everything.** The order is: the files, then `section_files`, the secrets directory,
+  the `.env` files, the environment, and then the overrides.
 - They are checked like every other value, and a problem in one names `overrides`.
 - `parse_overrides` turns `KEY=VALUE` texts into that dictionary. A dot separates levels, and the value is
   everything after the first `=`. Values stay text and are converted by the load. A list field takes
@@ -413,7 +493,7 @@ password = ["oops"]
 
 ```text
 ConfigError: 3 problems in bad.toml for App:
-    bad.toml:3: debgu: key not in the schema
+    bad.toml:3: debgu: key not in the schema (did you mean 'debug'?)
     bad.toml:7: db.port: invalid 'Port': must be between 1 and 65535
     bad.toml:8: db.password: expected type: 'enforced.data_types.SecretStr', got type 'list'
 ```
@@ -425,7 +505,7 @@ The same problems as data, in pydantic's shape, for a log or an API response:
 
 ```python
 >>> error.errors(include_context = False)
-[{'type': 'unknown', 'loc': ['bad.toml', 'debgu'], 'msg': 'key not in the schema'},
+[{'type': 'unknown', 'loc': ['bad.toml', 'debgu'], 'msg': "key not in the schema (did you mean 'debug'?)"},
  {'type': 'invalid', 'loc': ['bad.toml', 'db', 'port'], 'msg': "invalid 'Port': must be between 1 and 65535", 'input': 0},
  {'type': 'type', 'loc': ['bad.toml', 'db', 'password'], 'msg': "expected type: 'enforced.data_types.SecretStr', got type 'list'", 'input': '**********'}]
 >>> error.json(include_input = False)        # without the values
@@ -435,6 +515,11 @@ The same problems as data, in pydantic's shape, for a log or an API response:
   `servers[2].port` in the message. The line is in `ctx["line"]`, not in `loc`.
 - **A secret is never shown**: the input of a `SecretStr` field is `**********` in `errors()` and absent from
   the message. An unknown key has no `input` at all, since nothing says its value isn't a secret.
+- **An unknown key says which key you may have meant**: a field's Python name where the file has another
+  key for it (`max_size` for `max-size`: `the key of this field is 'max-size'`), else the one key of the same
+  level, not in the file already, that it is a near miss of (`prot` for `port`, `Debug` for `debug`:
+  `did you mean 'port'?`). The key is in `ctx["suggestion"]`. Only keys are named, never a value.
+  Overrides go the same way; an environment variable that names no field is still ignored.
 - `type` is `unknown`, `missing`, `section` (something other than a section where one belongs), `post_init`
   (below), or one of enforced's own (`type`, `invalid`, `length` ...). A `section` problem has no `input`
   either: what stands in a section's place may hold its secrets.
@@ -448,7 +533,8 @@ The same problems as data, in pydantic's shape, for a log or an API response:
 - `ConfigError` is both an `enforced.InvalidDataError` and a `ValueError`: catch whichever you already do.
 - **A configuration built or changed in code raises a `ConfigError` too**: `App(name = 1)`, or
   `app.name = 1` on a class with `frozen = False`. There is no file then: `error.file` is `None` and `loc`
-  starts with the field (`["name"]`). Secrets are masked the same way.
+  starts with the field (`["name"]`). Secrets are masked the same way, also in `error.problems` (enforced's
+  `Problem`s: one of a secret field has `**********` as its `value`) and in the error pickled.
 
 With several files or environment variables, each problem starts with where its value came from, and so
 does its `loc`:
@@ -457,7 +543,7 @@ does its `loc`:
 ConfigError: 3 problems in base.toml, prod.toml, APP_* for App:
     APP_DB__PORT: db.port: expected type: 'enforced.data_types.Port', got type 'str'
     base.toml:9: servers[1].port: invalid 'Port': must be between 1 and 65535
-    prod.toml:1: debgu: key not in the schema
+    prod.toml:1: debgu: key not in the schema (did you mean 'debug'?)
 ```
 
 `error.files` is the tuple of sources (`("base.toml", "prod.toml", "APP_*")`), and `error.file` the same
@@ -472,7 +558,7 @@ named in one `ConfigWarning`, so that a typo doesn't quietly leave you on a defa
 ```text
 ConfigWarning: 2 unknown keys ignored in new.toml for App (/home/me/shop/config.py:12):
     -> monitoring.random_flag
-    -> db.prot
+    -> db.prot (did you mean 'port'?)
 ```
 
 - After the class name comes where the class is defined (`file:line`, clickable). It is left out when
@@ -524,7 +610,9 @@ hosts: []
 - **A file is written whole or not at all**, even if the disk fills up halfway. The text goes to a
   temporary file next to the target, which then replaces it. An existing file keeps its permission bits
   (not its owner, ACLs or extended attributes); a symbolic link stays a link and its target is replaced; a
-  hard link is broken. The directory must be writable, not only the file.
+  hard link is broken. The directory must be writable, not only the file. The file is synced to the disk
+  before it takes its place, and the directory after it (not on Windows, which can't open a directory), so
+  the new file survives a power cut.
 
 ### As text, and as a dictionary
 
@@ -582,15 +670,20 @@ port = 5432
 ```
 
 - **A key with a default is written with it.** A key that is required, `None` by default or a secret is
-  commented out, with a placeholder of the right kind. **A `SecretStr` default is never written.**
+  commented out, with a placeholder of the right kind that loads once the `#` is taken off (`0`, `false`,
+  an enum's first value, `"0s"` for a duration, `1970-01-01` for a date, `00:00:00` for a time, `"0"` for a
+  `Decimal`, the zero `UUID`, an empty list or dictionary: `#[names]` in TOML and ini, `#names: {}` in YAML).
+  **A `SecretStr` default is never written.**
 - `#key = value` (no space) is a key to fill in, `# text` (with a space) is a note. People and programs can
   tell them apart.
 - Above each key: its `doc` (`field(doc = ...)`), whether it is `required` or a `secret`, and its type where
   that says more than the value (`Port`, `Literal['dev', 'prod']`, an enum with its values).
 - A section that is `None` by default is commented out with its keys. A list or dictionary of sections gets
-  one commented-out item to copy (`#[[servers]]`, `#[by_region.name]`); in ini, a comment says it can't hold
-  the list.
+  one commented-out item to copy (`#[[servers]]`, `#[by_region.name]`; in YAML `#- {}` where the section has
+  no keys); in ini, a comment says it can't hold the list. An empty dictionary default is `names: {}` in YAML.
 - **With its required keys filled in, the template loads and gives the defaults.**
+- **`template_text(App, "yaml")`** is the same template as text (TOML unless told), as `to_text` is to
+  `write`: for a `--print-template` option or a page of documentation.
 - JSON is refused with a `ValueError`, since it has no comments. An existing file is kept
   (`FileExistsError`) unless you pass `overwrite = True`: a template written over a real configuration
   would lose it. The name is taken with an exclusive create, so even a file made a moment before is kept.
@@ -620,8 +713,9 @@ size = 10
 - **Every value is text**: `true`, `5432` and `2.5` are converted like any other value.
 - `%` is just a `%` (no interpolation), and keys keep their case.
 
-ini can't hold a line break in a value, spaces around a value, a list whose only item is empty text, or a
-list of sections. Writing one of these is an error, and so is loading an ini file that gives text to a
+ini can't hold a line break in a value, spaces around a value, a list whose only item is empty text, a
+list of sections (an empty one too), or a line break in the name of a section (a key of a dictionary of
+sections). Writing one of these is an error, and so is loading an ini file that gives text to a
 `list[Server]` field (it names the field, and nothing is split). Use another format for such data. A
 dictionary of sections is fine: `[by_region.eu]`.
 
@@ -640,9 +734,13 @@ else (`no`, `08`, `1e3`, `null`, `~`, `=` ...) is quoted. An unquoted `2026-10-1
 ### TOML
 
 TOML has no null: a `None` is left out when writing, and loading the file gives the field its default.
+So a `None` is written only where that default is `None`: one in a field without a default
+(`port: int | None`), or with another default, would not load back as it was, and writing it is an error
+that names the key, in TOML and ini both (JSON and YAML write `null`). A section whose every value is
+`None` is written as an empty table (`[db]`), so it is there when the file is loaded.
 
 ## Not yet
 
 - Renamed keys (reading the old key too, with a warning).
 - A union of a section and something else (`db: Database | str`).
-- Several `.env` files, a directory of secret files, and a JSON Schema of a configuration.
+- A JSON Schema of a configuration.

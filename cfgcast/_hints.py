@@ -6,12 +6,15 @@ A section is any dataclass (a configuration is one): this module is below `_base
 `Config`. The rest of cfgcast takes a section the same way (`_build`, `to_dict`, `__cfg_sections__`, the template).
 """
 from types import UnionType
-from typing import Annotated, Any, Literal, NamedTuple, TypeAliasType, Union, get_args, get_origin, get_type_hints
+from typing import Annotated, Any, Callable, Literal, NamedTuple, TypeAliasType, Union, get_args, get_origin, get_type_hints
 from enforced.data_types import SecretStr
 import collections.abc
 import dataclasses
 
 OPTIONS_ATTR = "__cfg_options__"
+
+#* How a class writes its fields' names as keys: a style by name, or a function of the name (`str -> str`).
+type KeyStyle = Literal["kebab-case"] | Callable[[str], str]
 
 
 class Options(NamedTuple):
@@ -19,7 +22,9 @@ class Options(NamedTuple):
     strict: bool = True
     frozen: bool = True
     env_prefix: str | None = None
-    keys: str | None = None
+    keys: KeyStyle | None = None
+    env_file: Any = None                                            # a path, an `optional(...)`, or a list of them
+    secrets_dir: Any = None                                         # a path, or an `optional(...)`
 
 
 #* Where `cfgcast.field` keeps what it is told, in a field's `metadata`: {"key": ..., "doc": ...}.
@@ -32,8 +37,13 @@ def said(field: Any, what: str) -> Any:
     return (field.metadata.get(METADATA) or {}).get(what)
 
 
-def styled(name: str, style: str | None) -> str:
-    """A field's name as the key of a file, in the style of the class's `keys`: `max_size` is `max-size` in kebab-case, `class_` is `class`."""
+def styled(name: str, style: KeyStyle | None) -> str:
+    """
+    A field's name as the key of a file, in the style of the class's `keys`: `max_size` is `max-size` in kebab-case,
+    `class_` is `class`; a function's result as it is (checked at the class statement: text that isn't empty).
+    """
+    if callable(style):
+        return style(name)
     return name.rstrip("_").replace("_", "-") if style == "kebab-case" else name
 
 

@@ -13,8 +13,9 @@ It is made two ways:
   `file`, `schema` and `entries` are `None` (class attributes), and `errors()` and the message come from
   enforced's problems, their `loc`s without a file.
 
-Either way the input of a `SecretStr` field is never shown, in the message or in `errors()`, and an
-unknown key's value not at all: nothing says it isn't a secret.
+Either way the input of a `SecretStr` field is never shown, in the message, `errors()`, `json()`, `problems`
+(enforced's `Problem`s of a secret field are replaced by ones whose `value` is the mask) or a pickled error, and
+an unknown key's value not at all: nothing says it isn't a secret.
 
 `ConfigWarning` says which unknown keys a lenient schema (`strict = False`) ignored, in the same shape.
 """
@@ -25,6 +26,7 @@ from ._colours import formatter
 from ._hints import mentions_secret
 import inspect
 import os
+import threading
 
 #* {"type", "loc", "msg", "input", "ctx"}; loc starts with the file, then the key path: ("app.toml", "db", "port").
 type Problem = dict[str, Any]
@@ -76,19 +78,78 @@ class ConfigError(InvalidDataError, ValueError):
             self._message = _message(entries, f"in {_class_of(self)}", False)
         return self._message
 
+    @property
+    def problems(self) -> list[Any]:
+        """
+        enforced's `Problem`s (none for an error of a file: see `errors()`). Those of a secret field are not
+        enforced's own, which hold the value and show it (`str(problem)`, `repr`, a pickle): each is replaced by
+        one whose `value` is the mask and whose text is its line of the message.
+        """
+        problems: list[Any] = InvalidDataError.problems.fget(self)     # type: ignore[attr-defined]  # the base's property
+        if problems and self.entries is None and self._safe_entries is None:
+            self._mask_secrets(problems)
+        return problems
+
+    @problems.setter
+    def problems(self, problems: Any) -> None:
+        InvalidDataError.problems.fset(self, problems)                 # type: ignore[attr-defined]
+        self._safe_entries = None
+
+    #* Of an error made by enforced: its entries, the input of a secret field masked, made from enforced's problems
+    #* before those of a secret field are replaced (`_mask_secrets`): what errors() and the message say.
+    _safe_entries: list[Problem] | None = None
+
     def _enforced_entries(self) -> list[Problem]:
         """enforced's entries of a direct construction or assignment, with the input of a secret field masked."""
-        secret = {_root(problem.parameter) for problem in self.problems if mentions_secret(problem.annotation)}
-        entries = InvalidDataError.errors(self)
-        for entry in entries:
-            if entry["loc"] and entry["loc"][0] in secret and "input" in entry:
-                entry["input"] = MASK
-        return entries
+        if self.problems and self._safe_entries is not None:           # reading problems masks them, once
+            return self._safe_entries
+        return InvalidDataError.errors(self)                            # no problems: a call that can't be bound
+
+    def _mask_secrets(self, problems: list[Any]) -> None:
+        """
+        The entries made from enforced's problems (the input of a secret field masked), then, in place, each
+        problem of a secret field replaced by its masked copy. Once, under a lock: another thread reading the
+        problems meanwhile must not make entries from problems already masked.
+        """
+        with _MASKING:
+            if self._safe_entries is not None:
+                return
+            secret = {_root(problem.parameter) for problem in problems if mentions_secret(problem.annotation)}
+            entries: list[Problem] = []
+            for index, problem in enumerate(problems):
+                own = InvalidDataError(problems = [problem], context = self.context).errors()
+                if _root(problem.parameter) in secret:
+                    for entry in own:
+                        if "input" in entry:
+                            entry["input"] = MASK
+                    problems[index] = _masked(problem, "; ".join(f"{_where(entry['loc'], False)}: {entry['msg']}" for entry in own))
+                entries += own
+            self._safe_entries = entries
 
     def __reduce__(self) -> tuple[Any, ...]:
         if self.entries is None:
-            return InvalidDataError.__reduce__(self)              # its message (masked) and problems, as this class
+            #* Its message (masked), its problems (those of a secret field masked) and its entries, as this class.
+            problems = self.problems
+            return (_restore_enforced, (type(self), self.message, self.context, problems, self._safe_entries))
         return (type(self), (self.files, self.schema, self.entries))
+
+
+_MASKING = threading.Lock()
+
+
+def _masked(problem: Any, text: str) -> Any:
+    """enforced's `problem` with the mask for its value, and `text` (its line of the message, which holds no value) as its text."""
+    return type(problem)(problem.kind, problem.parameter, problem.expected, MASK, problem.origin,
+                         lambda: text, problem.detail, problem.annotation)
+
+
+def _restore_enforced(cls: type[ConfigError], message: str, context: str, problems: list[Any],
+                      entries: list[Problem] | None) -> ConfigError:
+    """Unpickle a `ConfigError` made by enforced: as enforced does (its `__init__` never runs), with the masked entries."""
+    error = cls.__new__(cls)
+    InvalidDataError.__init__(error, message, problems = problems, context = context)
+    error._safe_entries = entries
+    return error
 
 
 class FrozenConfigError(FrozenInstanceError):
@@ -124,7 +185,7 @@ class ConfigWarning(InvalidDataWarning):
         head = (f"{style(count, 'bold_red')} unknown key{'s' if count != 1 else ''} ignored in {style(self.file, 'cyan')} "
                 f"for {style(getattr(self.schema, '__name__', self.schema), 'bold_yellow')}"
                 f"{f' ({style(located, 'cyan')})' if located else ''}:")
-        return "\n".join([head, *(f"    -> {_from(p, self.files)}{style(_where(p['loc'], True), 'bold_red')}" for p in self.entries)])
+        return "\n".join([head, *(f"    -> {_from(p, self.files)}{style(_where(p['loc'], True), 'bold_red')}{_hint(p, style)}" for p in self.entries)])
 
     def errors(self, *, include_input: bool = True, include_context: bool = True) -> list[Problem]:
         """The ignored keys, in the shape of `ConfigError.errors()`. There is never an `input`."""
@@ -147,6 +208,16 @@ def _located(schema: Any) -> str | None:
     except (TypeError, OSError):
         return None
     return f"{file}:{line}" if file else None   # colon format allows editors like VSCode to jump to the line directly
+
+
+def _hint(problem: Problem, style: Callable[[Any, str], str]) -> str:
+    """What an ignored key is said with: ` (did you mean 'port'?)` where a key of the schema is near it (`ctx["suggestion"]`), else nothing."""
+    suggestion = (problem.get("ctx") or {}).get("suggestion")
+    if not isinstance(suggestion, str):
+        return ""
+    if "the key of this field is" in problem.get("msg", ""):        # a field's Python name: said as the error says it
+        return f" (the key of this field is {style(repr(suggestion), 'bold_blue')})"
+    return f" (did you mean {style(repr(suggestion), 'bold_blue')}?)"
 
 
 def _copies(entries: list[Problem], include_input: bool, include_context: bool) -> list[Problem]:

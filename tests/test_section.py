@@ -1,5 +1,6 @@
 """`App.load(..., section = ...)`: a configuration that is one part of a bigger file."""
 import dataclasses
+import importlib.util
 
 import pytest
 
@@ -173,6 +174,8 @@ def test_a_plain_dataclass_is_a_section_everywhere(tmp_path):
     assert getattr(WithPlain, SECTIONS_ATTR) == {"pool": PlainPool, "pools": list[PlainPool]}
     assert to_dict(app) == {"name": "n", "pool": {"size": 3, "hosts": ["a"]}, "pools": [{"size": 2, "hosts": []}]}
     for suffix in ("json", "toml", "yaml"):
+        if suffix == "yaml" and importlib.util.find_spec("yaml") is None:      # without PyYAML: the others only
+            continue
         write(app, tmp_path / f"app.{suffix}")
         assert WithPlain.load(tmp_path / f"app.{suffix}") == app, suffix
 

@@ -18,6 +18,8 @@ Since 2026-11-15, one file per rule built then (the same data in every format of
 | `fleet.json` / `.toml` / `.yaml` | a list of sections, each with a section of its own (`servers: list[Server]`, `[[servers]]` and `[servers.tls]` in TOML). No ini: it can't hold one |
 | `schedule.*` (all five) | a `date`, a `time` and a `datetime` (TOML's own literals, YAML's bare date, text elsewhere), durations as text in every form enforced reads (`1h30m`, `PT1H30M`, `1:30:00`, `1h 30m`; a `list[timedelta]`), and a dictionary of sections (`[regions.eu]`) |
 | `layers/base.toml`, `prod.yaml`, `local.ini` | three layers of one configuration, loaded in that order: a section merged, a value and a list replaced |
+| `layers/secrets/` (since 2026-12-20) | a secrets directory: `db__user` and `DB__POOL__MAX_SIZE` (one file per key, named as a variable without its prefix, case ignored), and a `README` that names no field and is ignored. `secrets_dir = "cfgs/layers/secrets"` over the three layers |
+| `fleet_parts/` (since 2026-12-20) | `fleet.*` again, its servers one file each: `fleet.toml` holds the name, `servers/01-web-1.toml`, `02-web-2.ini`, `03-db-1.json` one server each (`section_files = {"servers": "cfgs/fleet_parts/servers/*"}`, taken in the order of their names). ini holds an item, though not a list of them |
 | `keys.*` (all five, since 2026-11-16) | keys that are no Python names: a reserved word (`class`), capitals and dashes (`X-Request-Id`), a kebab-case section (`[rate-limit]`, `max-size`). `tests/simulation.py` also asks them for the line of a key (`sources_of`) and makes a template of their schema |
 
 ## Format traps in these files

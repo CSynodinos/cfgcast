@@ -1,0 +1,3 @@
+# The fleet of fleet.toml, its servers one file each (servers/): load with
+# section_files = {"servers": "cfgs/fleet_parts/servers/*"}.
+name = "fleet"

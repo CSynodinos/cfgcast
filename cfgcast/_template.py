@@ -14,11 +14,13 @@ turns the tree into lines, with the writers' own rules for a key and a value. Co
 lines only (`#`): ini has no other kind.
 """
 from dataclasses import MISSING, dataclass, field as dataclass_field, is_dataclass
-from datetime import timedelta
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 from enum import Enum
 from types import NoneType
 from typing import Annotated, Any, Callable, Literal, TypeAliasType, Union, get_args, get_origin
 from types import UnionType
+from uuid import UUID
 from ._hints import hints_of, is_dict, is_list, keys_of, members, mentions_secret, said, section_of
 from ._readers import CfgType
 from ._writers import _INI_KEY, _ini_text, _plain, _save, _toml_key, _toml_value, _yaml_key, _yaml_mapping
@@ -37,13 +39,18 @@ class _Value:
 
 @dataclass
 class _Section:
-    """A key of keys. `kind`: one section, or the one example of a list (`"list"`) or dictionary (`"dict"`) of them."""
+    """
+    A key of keys. `kind`: one section, or the one example of a list (`"list"`) or dictionary (`"dict"`) of them.
+    `mapping`: a dictionary of values (a `dict[str, int]`, a default's), not a section: YAML writes one with no keys `{}`,
+    as null is an empty section only.
+    """
     key: str
     notes: list[str]
     kind: str
     active: bool
     required: bool
     items: list["_Value | _Section"] = dataclass_field(default_factory = list)
+    mapping: bool = False
 
 
 type _Item = _Value | _Section
@@ -69,9 +76,8 @@ def template_text(schema: type, cfg_type: CfgType) -> str:
     return "\n".join(lines) + "\n"
 
 
-def save_template(schema: type, file: str | os.PathLike[str], cfg_type: CfgType, overwrite: bool) -> None:
-    """`template_text` as the whole of `file`; a file that is there is kept (`FileExistsError`) unless `overwrite`."""
-    text = template_text(schema, cfg_type)                          # made in full first: a refusal writes nothing
+def save_template(text: str, file: str | os.PathLike[str], overwrite: bool) -> None:
+    """A template's text (`template_text`, made in full first: a refusal writes nothing) as the whole of `file`; a file that is there is kept (`FileExistsError`) unless `overwrite`."""
     try:
         _save(file, text, new = not overwrite)                      # not a look, then a write: a file made between the two would be lost
     except FileExistsError:
@@ -90,7 +96,7 @@ def _items(schema: type, instance: Any, above: tuple[type, ...]) -> list[_Item]:
     for key, field in keys_of(schema).items():
         hint = hints.get(field.name)
         default = getattr(instance, field.name, MISSING) if instance is not None else _default(field)
-        notes = [line for line in str(said(field, "doc") or "").splitlines() if line.strip()]
+        notes = [_shown(line) for line in str(said(field, "doc") or "").splitlines() if line.strip()]
         section = section_of(hint)
         if section is not None:
             items.append(_section(key, notes, section, hint, default, (*above, schema)))
@@ -127,6 +133,11 @@ def _section(key: str, notes: list[str], section: tuple[str, type], hint: Any, d
     return _Section(key, [*notes, _note(required, False, hint), many], "dict" if kind == "dict" else "list", False, required, _items(schema, None, above))
 
 
+def _shown(note: str) -> str:
+    """A line of a doc as a comment can hold it: a character that isn't printable (a control, `\\x80`) escaped, which TOML and YAML refuse in a comment."""
+    return "".join(char if char.isprintable() or char == "\t" else repr(char)[1:-1] for char in note)
+
+
 def _value(key: str, notes: list[str], hint: Any, default: Any) -> _Item:
     required, secret = default is MISSING, mentions_secret(hint)
     plain: Any = None
@@ -137,16 +148,19 @@ def _value(key: str, notes: list[str], hint: Any, default: Any) -> _Item:
         except (TypeError, ValueError):                             # a default no file can hold: the key is left to its default
             plain = None
     if plain is None:
+        if is_dict(hint) and not is_list(hint):
+            #* A dictionary to fill in is an empty one: ini holds it as a section (`#[names]`), not as text (`#names =`).
+            return _Section(key, [*notes, _note(required, secret, hint)], "one", False, required, mapping = True)
         return _Value(key, [*notes, _note(required, secret, hint)], _placeholder(hint), False, required)
     if isinstance(plain, dict) and all(isinstance(k, str) for k in plain):
-        return _Section(key, [*notes, _text(hint)], "one", True, False, _entries(plain))
+        return _Section(key, [*notes, _text(hint)], "one", True, False, _entries(plain), mapping = True)
     return _Value(key, [*notes, *([] if _is_obvious(hint) else [_text(hint)])], plain, True)
 
 
 def _entries(data: dict[str, Any]) -> list[_Item]:
     """A dictionary of a default as keys: a dictionary inside as a section, a None left out (no format writes one here)."""
     return [
-        _Section(key, [], "one", True, False, _entries(value)) if isinstance(value, dict) and all(isinstance(k, str) for k in value)
+        _Section(key, [], "one", True, False, _entries(value), mapping = True) if isinstance(value, dict) and all(isinstance(k, str) for k in value)
         else _Value(key, [], value, True)
         for key, value in data.items() if value is not None
         ]
@@ -198,8 +212,6 @@ def _placeholder(hint: Any) -> Any:
     """A value of the right kind for a key that has none: what is replaced when the key is filled in. Never a default."""
     if is_list(hint):
         return []
-    if is_dict(hint):
-        return {}
     for member in members(hint):
         if get_origin(member) is Literal:
             first = get_args(member)[0]
@@ -213,9 +225,22 @@ def _placeholder(hint: Any) -> Any:
             for plain, value in ((bool, False), (int, 0), (float, 0.0)):    # bool first: it is an int
                 if issubclass(member, plain):
                     return value
-            if issubclass(member, timedelta):
-                return "0s"                                         # a duration is text with a unit: "" is none
+            for kind, sample in _SAMPLES:
+                if issubclass(member, kind):
+                    return _plain(sample)
     return ""
+
+
+#* The placeholder of a type whose empty text doesn't load: a value of it, plain (each format then writes it in its own
+#* way: TOML a date as a date, `#day = 1970-01-01`). datetime before date: it is one.
+_SAMPLES: tuple[tuple[type, Any], ...] = (
+    (datetime, datetime(1970, 1, 1)),
+    (date, date(1970, 1, 1)),
+    (time, time(0, 0)),
+    (timedelta, timedelta(0)),                                      # "0s": a duration is text with a unit
+    (Decimal, Decimal(0)),
+    (UUID, UUID(int = 0)),
+    )
 
 
 # ── the formats ─────────────────────────────────────────────────────────────
@@ -321,8 +346,15 @@ def _yaml(lines: _Lines, items: list[_Item], indent: int = 0, commented: bool = 
         head, notes, deeper = f"{_yaml_key(item.key)}:", list(item.notes), indent + 2
         if item.kind != "one":
             _block(lines, notes, [head], True, pad, apart = True)
-            lines.append(f"{pad}  #{'-' if item.kind == 'list' else _yaml_key(EXAMPLE) + ':'}")
+            #* The one item of a class with no keys is `{}`: a null item is no section (only a single section reads null as empty).
+            empty = "" if item.items else " {}"
+            lines.append(f"{pad}  #{'-' if item.kind == 'list' else _yaml_key(EXAMPLE) + ':'}{empty}")
             deeper = indent + 4
+        elif item.mapping and not item.items:
+            #* An empty dictionary is `{}`: null is an empty section, not an empty dictionary.
+            _block(lines, notes, [f"{head} {{}}"], off, pad, apart = True)
+            lines.noted = True
+            continue
         else:
             #* A section with nothing active below it is null to YAML: loading takes that as an empty section.
             _block(lines, notes, [head], off, pad, apart = True)

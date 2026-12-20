@@ -8,3 +8,8 @@ CLAUDE.md
 # the site mkdocs builds (mkdocs.yml)
 site/
 PLAN.md
+# the fuzz tests' database (Hypothesis), the coverage (pytest --cov)
+.hypothesis/
+.coverage
+.coverage.*
+coverage.xml

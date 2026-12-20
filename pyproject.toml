@@ -11,7 +11,7 @@ requires-python = ">=3.13"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Christos Synodinos" }]
-dependencies = ["enforced>=0.2.0", "tomli-w>=1.1"]
+dependencies = ["enforced>=0.5.1", "tomli-w>=1.1"]
 keywords = [
     "configuration",
     "config",
@@ -48,8 +48,10 @@ Changelog = "https://github.com/CSynodinos/cfgcast/blob/main/CHANGELOG.md"
 yaml = ["PyYAML>=6"]
 # pip install "cfgcast[colour]": coloured messages (clitint, as enforced[colour]). Without it every message is plain text.
 colour = ["clitint>=0.1.6"]
-# pip install -e ".[dev]": what the tests need (clitint too, so the colours are tested).
-dev = ["pytest", "mypy", "PyYAML>=6", "types-PyYAML", "clitint>=0.1.6", "build", "twine"]
+# pip install -e ".[dev]": what the tests need (clitint too, so the colours are tested; Hypothesis for the fuzz tests,
+# which are skipped without it, pinned to one major: the ci profile's derandomized examples change with its version;
+# pytest-cov for the coverage the CI reports).
+dev = ["pytest", "pytest-cov", "hypothesis>=6.177,<7", "mypy", "PyYAML>=6", "types-PyYAML", "clitint>=0.1.6", "build", "twine"]
 # The site (mkdocs.yml): pip install -e ".[docs]", then mkdocs serve.
 docs = ["mkdocs-material>=9.5,<10"]
 
@@ -61,3 +63,18 @@ version = { attr = "cfgcast.__version__" }
 
 [tool.setuptools.package-data]
 cfgcast = ["py.typed"]
+
+[tool.coverage.run]
+# python -m pytest --cov: what the suite runs of cfgcast, its branches too. tests/simulation.py is run by itself, and
+# not measured here.
+source = ["cfgcast"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+    "^\\s*\\.\\.\\.$",
+]

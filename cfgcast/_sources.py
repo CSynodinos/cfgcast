@@ -13,12 +13,16 @@ coercion does the rest; a list field takes `a, b, c` (ini's rule) or a JSON arra
 a JSON object.
 
 A `.env` file holds such variables as `KEY=VALUE` lines (`read_env_file`): the defaults of a machine,
-under what the process environment says.
+under what the process environment says. Several are read in order, a later one winning.
+
+A secrets directory (`read_secrets_dir`) holds one file per key, named as a variable without its prefix
+(`db__password`): the text of the file is the value. Docker and Kubernetes hand secrets over this way.
 """
 from collections.abc import Mapping
 from typing import Any, get_type_hints
 from ._hints import is_dict, is_list, keys_of, section_of, split_list
 from ._readers import RawConfigData
+import errno
 import json
 import os
 import re
@@ -80,6 +84,21 @@ def optional(path: str | os.PathLike[str]) -> OptionalFile:
     return OptionalFile(path)
 
 
+def files_of(given: Any, what: str) -> list[Any]:
+    """
+    `given` as a list of files: one path or `optional(path)`, or a list / tuple of them. A `TypeError`
+    that starts with `what` (`"env_file"`) for anything else.
+    """
+    one = isinstance(given, (str, os.PathLike, OptionalFile))
+    if not one and not isinstance(given, (list, tuple)):
+        raise TypeError(f"{what} must be a path or a list of paths, got {given!r}")
+    files = [given] if one else list(given)
+    for file in files:
+        if not isinstance(file, (str, os.PathLike, OptionalFile)):
+            raise TypeError(f"{what} must be a path or a list of paths, got {file!r} in the list")
+    return files
+
+
 def is_absent(path: str | os.PathLike[str]) -> bool:
     """Whether nothing is at `path`. A broken symbolic link is something: a file that was meant to be there."""
     return not os.path.lexists(path)
@@ -104,6 +123,7 @@ class Sources:
         self.files = files
         self.defaults: set[Path] = set()                            # the key paths no source gave: the class's default was taken
         self._noted: dict[Path, str] = {}
+        self.items: frozenset[str] = frozenset()                    # the files of `section_files`: each one item of a list
 
     def within(self, path: Path, name: str) -> Path:
         """`path` as it is in the source `name`: after the section, in a file that was read from one."""
@@ -120,6 +140,14 @@ class Sources:
             name = self._noted.get(path[:end])
             if name is not None:
                 return name
+        return self.last
+
+    def missing_in(self, path: Path) -> str:
+        """What a key missing at `path` names: the file of a `section_files` item it is in, else the last file."""
+        for end in range(len(path), 0, -1):                         # a note of the path or above it, not of()'s fallback
+            name = self._noted.get(path[:end])
+            if name is not None:
+                return name if name in self.items else self.last
         return self.last
 
     def line(self, path: Path, name: str) -> int | None:
@@ -159,13 +187,20 @@ class Sources:
 
 def layer(data: RawConfigData, over: RawConfigData, name: str, sources: Sources, path: Path = ()) -> None:
     """`over` laid on `data`, in place: a section merged key by key, anything else replaced (and noted as `name`'s)."""
-    for key, value in over.items():
-        here = (*path, key)
-        if isinstance(value, dict) and isinstance(data.get(key), dict):
-            layer(data[key], value, name, sources, here)
-        else:
+    #* A loop over a stack, not a recursion: two files nested deeper than Python's recursion limit (JSON's parser
+    #* takes 3000) are merged too, and the error is the ConfigError of the data, not a RecursionError.
+    stack = [(data, iter(over.items()), path)]
+    while stack:
+        target, items, where = stack[-1]
+        for key, value in items:
+            here = (*where, key)
+            if isinstance(value, dict) and isinstance(target.get(key), dict):
+                stack.append((target[key], iter(value.items()), here))      # its keys first, then the rest of these
+                break
             sources.note(here, name)
-            data[key] = value
+            target[key] = value
+        else:
+            stack.pop()
 
 
 def read_env(schema: type, prefix: str, env: Mapping[str, str]) -> list[tuple[str, Path, RawConfigData]]:
@@ -189,7 +224,7 @@ def read_env(schema: type, prefix: str, env: Mapping[str, str]) -> list[tuple[st
         if target is None and name.lower().endswith(_FILE) and text:    # an empty one is as good as unset
             target = field_of(schema, name[:-len(_FILE)].split("__"))
             if target is not None and section_of(target[1]) is None:
-                text = _file_text(variable, text)
+                text = _file_text(text, variable)
             else:
                 target = None
         if target is None:
@@ -208,16 +243,60 @@ def read_env(schema: type, prefix: str, env: Mapping[str, str]) -> list[tuple[st
 _FILE = "_file"
 
 
-def _file_text(variable: str, path: str) -> str:
-    """The text of the file a `_FILE` variable names. An error names the variable and the path, never what was read."""
+def _file_text(path: str, variable: str | None = None) -> str:
+    """
+    The text of the file a `_FILE` variable names (or a file of a secrets directory, `variable` None), one line
+    break at its end taken off. An error names the variable and the path, never what was read.
+    """
+    said = f"{variable}: the file it names" if variable else "the file"
+    #* Not UTF-8 is raised after the except: the UnicodeDecodeError, its __context__ there, holds the bytes read.
+    text = None
     try:
         with open(path, encoding = "utf-8") as stream:
             text = stream.read()
     except UnicodeDecodeError:
-        raise ValueError(f"{variable}: the file it names is not UTF-8 text: {path}") from None
+        pass
     except OSError as error:
-        raise type(error)(error.errno, f"{variable}: {error.strerror or 'the file it names can not be read'}", path) from None
+        raise type(error)(error.errno, f"{variable + ': ' if variable else ''}{error.strerror or said + ' can not be read'}", path) from None
+    if text is None:
+        raise ValueError(f"{said} is not UTF-8 text: {path}")
     return text[:-1] if text.endswith("\n") else text
+
+
+# ── a secrets directory ─────────────────────────────────────────────────────
+
+def read_secrets_dir(schema: type, directory: str | os.PathLike[str]) -> list[tuple[str, Path, RawConfigData]]:
+    """
+    The files of `directory` that name a field of `schema`, each as `(file, key path, {key: {key: value}})`:
+    one layer per file, in the order of their names. A file is named as a variable without its prefix:
+    `password` is the key `password`, `db__password` is `db.password` (`__` between levels, case ignored,
+    `-` as `_`). The text of the file is the value (UTF-8, one line break at its end taken off), read as a
+    variable's is (a list field takes `a, b, c` or a JSON array).
+
+    A file that names no field, or names a section, is ignored: the directory holds other things too
+    (Kubernetes keeps `..data` there). An error names the file, never its text: one that can't be read
+    (the `OSError` of it), a directory where a field's file was expected (`IsADirectoryError`), text that
+    isn't UTF-8 or starts as JSON and isn't, and two files that name one field (`ValueError`).
+    """
+    found: list[tuple[str, Path, RawConfigData]] = []
+    given: dict[Path, str] = {}                                     # the key path -> the file that gave it
+    with os.scandir(directory) as entries:                          # FileNotFoundError, NotADirectoryError: the directory's
+        named = sorted((entry.name, entry.path, entry.is_dir()) for entry in entries)
+    for name, file, is_directory in named:
+        target = field_of(schema, name.split("__")) if name.strip() else None
+        if target is None or section_of(target[1]) is not None:
+            continue
+        path, hint = target
+        if is_directory:
+            raise IsADirectoryError(errno.EISDIR, f"a directory where the file of {'.'.join(path)} was expected", file)
+        if tuple(path) in given:
+            raise ValueError(f"{given[tuple(path)]} and {file} both give {'.'.join(path)}: keep one of them")
+        given[tuple(path)] = file
+        layer_: Any = text_value(file, _file_text(file), hint)
+        for key in reversed(path):
+            layer_ = {key: layer_}
+        found.append((file, tuple(path), layer_))
+    return found
 
 
 # ── a .env file ─────────────────────────────────────────────────────────────
@@ -311,11 +390,17 @@ def text_value(variable: str, text: str, hint: Any) -> Any:
     start = text.lstrip()[:1]
     for opens, wanted, what in (("[", list, "array"), ("{", dict, "object")):
         if start == opens and (is_list(hint) if wanted is list else is_dict(hint)):
+            #* The ValueError is raised after the except, not in it: the JSONDecodeError would be its __context__,
+            #* and its doc is the whole text, which may be a secret (error.msg and the position are not).
+            problem = None
             try:
                 value = json.loads(text)
             except json.JSONDecodeError as error:
-                #* error.msg and the position only: the document itself (error.doc) may be a secret.
-                raise ValueError(f"{variable}: starts with {opens!r} but is no JSON {what} ({error.msg}, at character {error.pos})") from None
+                problem = f"starts with {opens!r} but is no JSON {what} ({error.msg}, at character {error.pos})"
+            except RecursionError:                                  # the C parser's "Stack overflow"
+                problem = "nested too deeply to be read"
+            if problem is not None:
+                raise ValueError(f"{variable}: {problem}")
             if not isinstance(value, wanted):
                 raise ValueError(f"{variable}: starts with {opens!r} but is no JSON {what}")
             return value

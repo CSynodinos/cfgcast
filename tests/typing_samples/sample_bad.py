@@ -1,5 +1,5 @@
 """What a type checker must refuse: one error on each marked line (`tests/test_static_typing.py`)."""
-from cfgcast import Config, field, sources_of, write_template
+from cfgcast import Config, field, sources_of, template_text, write_template
 
 
 class Db(Config):
@@ -30,7 +30,16 @@ Pool(max_size = "many")                             # E: a cfgcast.field keeps t
 Pool(10)                                            # E: keyword-only
 sources_of(Pool()).nope                             # E: a dictionary
 write_template(Pool, "pool.toml", True)             # E: overwrite is keyword-only
+template_text(Pool, "json5")                        # E: no such format
 
 
 class Wrong(Config, strict = 1):                    # E: an option keeps its type
+    pass
+
+
+class WrongKeys(Config, keys = "camelCase"):        # E: a style that doesn't exist
+    pass
+
+
+class WrongFunction(Config, keys = len):            # E: a function that gives no text
     pass
