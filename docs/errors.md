@@ -452,14 +452,16 @@ A file nested deeper than its parser can go is a `ValueError` too, not a `Recurs
 ```python
 from pathlib import Path
 
-Path("deep.json").write_text('{"name": ' + "[" * 100_000 + "]" * 100_000 + "}")
-app = App.load("deep.json")
+Path("deep.toml").write_text("name = " + "[" * 1000 + "]" * 1000 + "\n")
+app = App.load("deep.toml")
 ```
 
 <!-- output -->
 ```text
-ValueError: deep.json: nested too deeply to be read
+ValueError: deep.toml: nested too deeply to be read
 ```
+
+(How deep JSON goes depends on the machine's stack: one reads 100 000 levels, another stops sooner.)
 
 ## Colours
 
