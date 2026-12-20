@@ -335,7 +335,7 @@ def test_the_marker_is_no_path():
 
 def _env_file(tmp_path: Path, text: str, name: str = ".env") -> Path:
     path = tmp_path / name
-    path.write_text(text, encoding = "utf-8")
+    path.write_text(text, encoding = "utf-8", newline = "")         # the line ends as written, on Windows too
     return path
 
 
@@ -660,6 +660,9 @@ def test_a_file_of_a_secrets_dir_that_cant_be_read_is_named_without_its_text(tmp
 
 
 def test_two_files_of_a_secrets_dir_that_name_one_field_are_refused(tmp_path):
+    (tmp_path / "case").write_text("")
+    if (tmp_path / "CASE").exists():
+        pytest.skip("a file system that ignores case (Windows, macOS) can't hold the two files")
     directory = _secrets(tmp_path, db__password = "a", DB__PASSWORD = "b")
     with pytest.raises(ValueError, match = "both give db.password") as caught:
         _Service.load([], secrets_dir = directory, overrides = {"name": "svc"})

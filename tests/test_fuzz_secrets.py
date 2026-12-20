@@ -194,8 +194,10 @@ def test_a_secret_in_an_ini_file_that_does_not_parse_is_never_shown(secrets: lis
     #* configparser's own errors echo the line (ParsingError, MissingSectionHeaderError) or name a key: read_ini
     #* says the file and the line only. A secret typed without its "=", before any section, twice, on a bad header.
     first, *rest = secrets
+    #* A header left open stays open: a secret ending in "]" would close it (`[S3cr3t]`, a section of that name, which is a
+    #* key and is named, as every key is: found by the deep run, 2026-12-20).
     lines = data.draw(st.lists(st.sampled_from([
-        "[DEFAULT]", "name = app", f"token = {first}", f"token {first}", first, f"[{first}", f"  {first}", "[db]",
+        "[DEFAULT]", "name = app", f"token = {first}", f"token {first}", first, f"[{first.rstrip(']')}", f"  {first}", "[db]",
         f"token: {first}", *(f"tokens = {each}" for each in rest),
         ]), min_size = 1, max_size = 6), label = "lines")
     with scratch() as folder:

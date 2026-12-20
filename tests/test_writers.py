@@ -55,7 +55,7 @@ def test_yaml_is_read_the_same_by_plain_pyyaml(tmp_path):
     yaml = pytest.importorskip("yaml")
     path = tmp_path / "x.yaml"
     write_yaml(path, {"s": TRICKY, **DATA})
-    assert yaml.safe_load(path.read_text()) == {"s": TRICKY, **DATA}      # YAML 1.1 readers get strings too
+    assert yaml.safe_load(path.read_text(encoding = "utf-8")) == {"s": TRICKY, **DATA}      # YAML 1.1 readers get strings too
 
 
 def test_floats_and_infinities(tmp_path):

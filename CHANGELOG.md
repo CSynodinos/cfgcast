@@ -4,7 +4,7 @@ All notable changes to cfgcast. The format follows [Keep a Changelog](https://ke
 the project uses [semantic versioning](https://semver.org/) (before 1.0, a minor or patch release may still change
 the API; such changes are listed under **Changed** and marked **breaking**).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-20
 
 Requires enforced 0.5.1 or later.
 
@@ -38,6 +38,9 @@ Requires enforced 0.5.1 or later.
 - The `TypeError` for a `keys` style that doesn't exist names the function form too; the one for `env_file` says
   "a path or a list of paths". `env_file` as a class keyword without an `env_prefix` is a `TypeError`.
 - **enforced 0.5.1** or later is required (it was 0.2.0).
+- **The README is short**, as kremy's is: each topic in full is a page of the
+  [documentation site](https://csynodinos.github.io/cfgcast/) (a schema, loading, when something is wrong, writing
+  files and templates, format details), and the examples of the README and of every page are run by the tests.
 - Tests: fuzz tests (Hypothesis) and a soak test, run small in every `pytest` and hard with
   `pytest -m "fuzz or soak" --fuzz deep --soak 5000`; a test workflow on GitHub Actions (Linux and Windows, 3.13,
   3.14 and 3.15 as a pre-release, free-threaded 3.14t, a run without the extras, coverage, mypy, the build, the
@@ -131,6 +134,6 @@ The first release. Requires Python 3.13 or later and enforced 0.2.0.
 - **Coloured messages** on a terminal (clitint), switched off with `CLITINT_COLOURS_OFF=1`, `NO_COLOR` or
   `turn_colours_off()`.
 
-[Unreleased]: https://github.com/CSynodinos/cfgcast/compare/v0.1.1...HEAD
+[0.2.0]: https://github.com/CSynodinos/cfgcast/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/CSynodinos/cfgcast/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/CSynodinos/cfgcast/releases/tag/v0.1.0

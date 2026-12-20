@@ -38,6 +38,7 @@ from ._hints import hints_of, key_of, section_of
 from ._readers import CfgType, RawConfigData
 from dataclasses import MISSING
 import dataclasses
+import errno
 import functools
 import json
 import math
@@ -338,7 +339,11 @@ def _save(file: str | os.PathLike[str], text: str, *, new: bool = False) -> None
     encoded = text.encode("utf-8")
     reserved = False
     if new:
-        os.close(os.open(file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))    # raises if the name is taken, a link too
+        #* O_EXCL raises if the name is taken, a link too, on POSIX; Windows creates what a dangling link points to, so a
+        #* link (or anything) there is refused first. The exclusive create still guards the moment after.
+        if os.path.lexists(file):
+            raise FileExistsError(errno.EEXIST, "File exists", os.fspath(file))
+        os.close(os.open(file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
         reserved = True
     try:
         directory = _replace(file, encoded)
