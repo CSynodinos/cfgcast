@@ -22,13 +22,13 @@
 #     (100 000 examples a test) and --soak 20000, and is the only job that runs then.
 # A newer push to a branch or a pull request cancels the older run (concurrency).
 # enforced and clitint are installed from PyPI (enforced>=0.5.1, as pyproject says), not from the sibling folders.
-# When it runs: a push to main or dev (the branch a change is tried on before main), a pull request, by hand, and
+# When it runs: a push to main or staging (the branch a change is tried on before main, as kremy's), a pull request, by hand, and
 # weekly (fuzz-and-soak only).
 name: tests
 
 on:
   push:
-    branches: [main, dev]
+    branches: [main, staging]
   pull_request:
   workflow_dispatch:
   schedule:
