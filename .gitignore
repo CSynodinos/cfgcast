@@ -13,3 +13,4 @@ PLAN.md
 .coverage
 .coverage.*
 coverage.xml
+env.sh
