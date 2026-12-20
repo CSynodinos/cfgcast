@@ -207,8 +207,9 @@ def test_a_deep_dictionary_is_a_config_error(depth: int) -> None:
 def test_a_deep_json_file_is_a_config_error(tmp_path: Path) -> None:
     file = tmp_path / "app.json"
     file.write_text('{"name": ' + "[" * 3000 + "]" * 3000 + "}", encoding = "utf-8")
-    with pytest.raises(ConfigError):
-        _Named.load(file)
+    #* A ConfigError of the data, or where the stack is small (Windows, 3.13) the reader's documented ValueError.
+    result: Outcome = outcome(lambda: _Named.load(file))
+    assert isinstance(result.error, ConfigError) or str(result.error) == f"{file}: nested too deeply to be read", result.error
 
 
 @pytest.mark.parametrize(("cfg_type", "depth"), [("yaml", 1000), ("toml", 1000), ("json", 100_000)])
@@ -232,5 +233,11 @@ def test_two_deep_files_are_layered(tmp_path: Path) -> None:
     #* Each parses (JSON's parser takes 3000), and their merge goes as deep without a RecursionError.
     file = tmp_path / "app.json"
     file.write_text('{"name": "x", "zz": ' + '{"a": ' * 3000 + "1" + "}" * 3000 + "}", encoding = "utf-8")
+    try:
+        _Named.load([file])
+    except ConfigError:
+        pass
+    except ValueError:
+        pytest.skip("JSON's parser doesn't take 3000 levels on this machine's stack (Windows, 3.13)")
     with pytest.raises(ConfigError, match = "zz"):
         _Named.load([file, file])
