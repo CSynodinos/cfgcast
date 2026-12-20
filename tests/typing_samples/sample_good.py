@@ -1,5 +1,5 @@
 """What a type checker must accept, and what it must know (`tests/test_static_typing.py` runs mypy on this)."""
-from cfgcast import Config, field, optional, parse_overrides, sources_of, write_template
+from cfgcast import Config, field, optional, parse_overrides, sources_of, template_text, write_template
 
 
 class Db(Config):
@@ -25,6 +25,14 @@ class Pool(Config, keys = "kebab-case"):
     tags: list[str] = field(default_factory = list, key = "Tags")
 
 
+class Upper(Config, keys = str.upper):              # keys as a function of the field's name
+    max_size: int = 10
+
+
+class Shouted(Upper):
+    min_size: int = 1
+
+
 app = App.load("app.toml")
 reveal_type(app)                                    # App
 reveal_type(app.db.port)                            # int
@@ -43,3 +51,5 @@ reveal_type(parse_overrides(["db.port=1"], App))    # dict[str, Any]
 App.load("pyproject.toml", section = "tool.app", overrides = {"name": "n"})
 Plain.load([], section = ["tool", "app"], overrides = parse_overrides(["name=n"], Plain))
 write_template(App, "app.toml", overwrite = True)
+text: str = template_text(App) + template_text(Pool, "yaml")
+Shouted(max_size = 3, min_size = 2)

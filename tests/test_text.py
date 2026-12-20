@@ -70,6 +70,8 @@ def test_without_plain_the_values_stay_as_they_are():
 
 @pytest.mark.parametrize("cfg_type", FORMATS)
 def test_text_is_what_write_writes_but_for_the_secrets(tmp_path, cfg_type):
+    if cfg_type == "yaml":
+        pytest.importorskip("yaml")
     path = tmp_path / f"app.{cfg_type}"
     write(APP, path)
     written = path.read_text(encoding = "utf-8")

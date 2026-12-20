@@ -60,7 +60,7 @@ def test_frozen_by_default_and_options_on_the_class():
     assert app.name == "b"
     with pytest.raises(InvalidDataError):
         app.name = 5                                                # type: ignore[assignment]  # still checked
-    assert vars(Database)[OPTIONS_ATTR] == (True, True, None, None) and vars(App)[OPTIONS_ATTR][:2] == (False, False)
+    assert vars(Database)[OPTIONS_ATTR] == (True, True, None, None, None, None) and vars(App)[OPTIONS_ATTR][:2] == (False, False)
 
 
 # ── a frozen configuration: FrozenConfigError ──────────────────────────────
@@ -245,11 +245,11 @@ def test_a_class_below_a_configuration_is_one_with_its_fields_and_its_own():
 
 
 def test_strict_env_prefix_and_keys_are_inherited_and_frozen_is_said_by_each_class():
-    assert vars(Prod)[OPTIONS_ATTR] == (False, True, "APP_", "kebab-case")
+    assert vars(Prod)[OPTIONS_ATTR] == (False, True, "APP_", "kebab-case", None, None)
 
     class Plain(Prod, strict = True, env_prefix = None, keys = None):
         pass
-    assert vars(Plain)[OPTIONS_ATTR] == (True, True, None, None)
+    assert vars(Plain)[OPTIONS_ATTR] == (True, True, None, None, None, None)
     assert Prod.from_dict({"max-size": "2"}).max_size == 2               # keys = "kebab-case", from Base
 
 

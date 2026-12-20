@@ -1,4 +1,4 @@
-"""`write_template`: a file with every key of a schema, the ones without a value commented out."""
+"""`write_template`: a file with every key of a schema, the ones without a value commented out; `template_text`: the same as text."""
 from enum import Enum
 from typing import Any, Literal
 import re
@@ -6,8 +6,7 @@ import re
 import pytest
 
 from enforced.data_types import SecretStr
-from cfgcast import Config, ConfigError, field, write_template
-from cfgcast._template import template_text
+from cfgcast import Config, ConfigError, field, template_text, write_template
 
 FORMATS = ["toml", "yaml", "ini"]
 
@@ -103,7 +102,8 @@ def test_a_template_with_its_required_keys_filled_in_gives_the_defaults(tmp_path
 
 @pytest.mark.parametrize("suffix", FORMATS)
 def test_the_default_of_a_secret_is_never_written(tmp_path, suffix):
-    file = tmp_path / f"app.{suffix}"
+    _needs(suffix)
+    file =tmp_path / f"app.{suffix}"
     write_template(Defaults, file)
     text = file.read_text()
     assert "s3cret-token" not in text
@@ -141,6 +141,7 @@ def test_a_section_takes_the_values_of_its_default():
 def test_a_dictionary_of_values_is_a_section():
     assert "# dict[str, int]\n[limits]\ncpu = 2\nmem = 4\n" in template_text(App, "toml")
     assert "# dict[str, int]\n[limits]\ncpu = 2\nmem = 4\n" in template_text(App, "ini")
+    _needs("yaml")
     assert "# dict[str, int]\nlimits:\n  cpu: 2\n  mem: 4\n" in template_text(App, "yaml")
 
 
@@ -264,6 +265,37 @@ def test_only_a_configuration_class_has_a_template(tmp_path, bad):
         write_template(bad, tmp_path / "app.toml")
 
 
+# ── template_text ───────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("suffix", FORMATS)
+def test_template_text_is_what_write_template_writes(tmp_path, suffix):
+    _needs(suffix)
+    file =tmp_path / f"app.{suffix}"
+    write_template(App, file)
+    assert template_text(App, suffix) == file.read_text()
+
+
+def test_template_text_is_toml_unless_told():
+    assert template_text(App) == template_text(App, "toml") and "[db]" in template_text(App)
+
+
+def test_template_text_never_holds_a_secret():
+    assert "hunter2" not in template_text(Database) and "#password = " in template_text(Database)
+
+
+@pytest.mark.parametrize("cfg_type, said", [("json", "JSON has no comments"), ("infer", "Unsupported configuration type"),
+                                            ("xml", "Unsupported configuration type")])
+def test_template_text_refuses_what_write_template_refuses(cfg_type, said):
+    with pytest.raises(ValueError, match = said):
+        template_text(App, cfg_type)                                # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad", [App(name = "a", db = Database(host = "h")), dict, "App", None, Config])
+def test_template_text_takes_a_configuration_class(bad):
+    with pytest.raises(TypeError, match = "template_text takes a configuration class"):
+        template_text(bad)
+
+
 def test_overwrite_is_a_bool(tmp_path):
     with pytest.raises(TypeError, match = "overwrite"):
         write_template(App, tmp_path / "app.toml", overwrite = 1)   # type: ignore[arg-type]
@@ -316,3 +348,33 @@ def test_a_duration_is_written_in_the_short_form_and_its_placeholder_loads(tmp_p
     assert "1h30m" in file.read_text()
     file.write_text(_uncommented(file.read_text(), "wait"))
     assert Job.load(file) == Job(wait = timedelta(0))
+
+
+@pytest.mark.parametrize("suffix, lines", [
+    ("toml", ["#day = 1970-01-01", "#at = 1970-01-01 00:00:00", "#clock = 00:00:00", '#amount = "0"', '#id = "00000000-0000-0000-0000-000000000000"', "#[names]"]),
+    ("ini", ["#day = 1970-01-01", "#at = 1970-01-01T00:00:00", "#clock = 00:00:00", "#amount = 0", "#id = 00000000-0000-0000-0000-000000000000", "#[names]"]),
+    ("yaml", ["#day: 1970-01-01", "#at: 1970-01-01 00:00:00", "#clock: '00:00:00'", "#amount: '0'", "#id: 00000000-0000-0000-0000-000000000000", "#names: {}"]),
+    ])
+def test_a_placeholder_is_a_value_of_its_type_in_the_format_s_own_way(tmp_path, suffix, lines):
+    """A date, a datetime, a time, a `Decimal`, a `UUID` and a dictionary to fill in each load once the `#` is taken off."""
+    _needs(suffix)
+    from datetime import date, datetime, time
+    from decimal import Decimal
+    from uuid import UUID
+
+    class Ledger(Config):
+        day: date
+        at: datetime
+        clock: time
+        amount: Decimal
+        id: UUID
+        names: dict[str, int]
+
+    text = template_text(Ledger, suffix)
+    for line in lines:
+        assert line in text.splitlines()
+    file = tmp_path / f"ledger.{suffix}"
+    file.write_text(_uncommented(text, "day", "at", "clock", "amount", "id", "[names]" if suffix != "yaml" else "names"))
+    assert Ledger.load(file) == Ledger(
+        day = date(1970, 1, 1), at = datetime(1970, 1, 1), clock = time(0), amount = Decimal(0), id = UUID(int = 0), names = {},
+        )

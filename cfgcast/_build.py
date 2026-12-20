@@ -17,6 +17,7 @@ from types import NoneType
 from typing import Any, Sequence, get_type_hints
 from enforced import InvalidDataError, validate_function
 from enforced.data_types import SecretStr
+import difflib
 import os
 import warnings
 from ._errors import MASK, ConfigError, ConfigWarning, Problem
@@ -25,6 +26,10 @@ from ._sources import Path, Sources, note_loaded
 
 #* What a `post_init` problem says in place of an exception's text that holds a secret.
 SECRET_IN_TEXT = "(its text is left out: it holds a secret)"
+
+#* How near an unknown key must be to a key of its level to be suggested: difflib's ratio, case ignored.
+#* One letter changed or two swapped in a key of four (`prot`, `port`) is 0.75.
+NEAR = 0.75
 
 _OUR_FILES = (os.path.dirname(os.path.abspath(__file__)) + os.sep,)
 
@@ -88,10 +93,16 @@ def _build(schema: type, data: Any, path: Path, lenient: bool, run: _Run) -> tup
         here = (*path, key)
         if key not in keys:
             #* No "input": whether the value of a key nobody declared is a secret, nothing can say.
-            said = "key not in the schema"
-            if names.get(key, key) != key:                          # the field's name, where the file has another key for it
-                said += f" (the key of this field is {names[key]!r})"
-            (problems if strict else ignored).append(sources.problem("unknown", here, said, {"schema": schema.__name__}))
+            #* A suggestion names a key of the schema, never a value: it is safe in a message and a warning.
+            said, ctx = "key not in the schema", {"schema": schema.__name__}
+            suggestion = _suggestion(key, keys, names, data)
+            if suggestion is not None:
+                ctx["suggestion"] = suggestion
+                if names.get(key, key) != key:                      # the field's name, where the file has another key for it
+                    said += f" (the key of this field is {suggestion!r})"
+                else:
+                    said += f" (did you mean {suggestion!r}?)"
+            (problems if strict else ignored).append(sources.problem("unknown", here, said, ctx))
             continue
         name = keys[key].name
         hint = hints.get(name)
@@ -114,8 +125,9 @@ def _build(schema: type, data: Any, path: Path, lenient: bool, run: _Run) -> tup
         if key in data:
             continue
         if field.default is MISSING and field.default_factory is MISSING:
-            #* The last file: a key that no layer has is missing from the one that had the last word.
-            problems.append(sources.problem("missing", (*path, key), "missing key", {"schema": schema.__name__}, sources.last))
+            #* The last file: a key that no layer has is missing from the one that had the last word (in an item of
+            #* `section_files`, that item's file).
+            problems.append(sources.problem("missing", (*path, key), "missing key", {"schema": schema.__name__}, sources.missing_in(path)))
         else:
             sources.defaults.add((*path, key))
 
@@ -149,6 +161,25 @@ def _build(schema: type, data: Any, path: Path, lenient: bool, run: _Run) -> tup
     #* For sources_of: where this instance was built from. Kept beside it, not on it (`_sources._LOADED`).
     note_loaded(instance, sources, path)
     return instance, []
+
+
+def _suggestion(key: Any, keys: dict[str, Any], names: dict[str, str], given: dict[Any, Any]) -> str | None:
+    """
+    The key to write in place of an unknown one: the key of the field it names (a field's Python name, where the
+    file has another key for it: `max_size` is `max-size`), else the one key of this level, not given already,
+    that it is nearest to by spelling (`prot` is `port`; a key or its field's name, case ignored). None if none is near.
+    """
+    if names.get(key, key) != key:
+        return names[key]
+    if not isinstance(key, str):
+        return None
+    candidates: dict[str, str] = {}                                 # a spelling, lower case -> the key it stands for
+    for known, field in keys.items():
+        if known not in given:
+            for spelling in (known, field.name):
+                candidates.setdefault(spelling.lower(), known)
+    near = difflib.get_close_matches(key.lower(), candidates, n = 1, cutoff = NEAR)
+    return candidates[near[0]] if near else None
 
 
 def _construct(schema: type, arguments: dict[str, Any]) -> Any:

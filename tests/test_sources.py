@@ -9,7 +9,7 @@ import warnings
 import pytest
 
 from enforced.data_types import Port, SecretStr
-from cfgcast import Config, ConfigError, ConfigWarning, optional
+from cfgcast import Config, ConfigError, ConfigWarning, optional, sources_of
 from cfgcast._sources import Sources, layer, read_env, read_env_file
 import os
 
@@ -214,7 +214,7 @@ def test_text_that_starts_as_json_and_is_not_is_refused_without_its_value(tmp_pa
     for env in ({"APP_KEYS": '["hunter2", '}, {"APP_LIMITS": '{"hunter2"}'}):
         with pytest.raises(ValueError, match = "APP_(KEYS|LIMITS): starts with") as info:
             App.load(base, env_prefix = "APP_", env = env)
-        assert "hunter2" not in str(info.value) and info.value.__cause__ is None and info.value.__suppress_context__
+        assert "hunter2" not in str(info.value) and info.value.__cause__ is None and info.value.__context__ is None
 
 
 def test_a_problem_names_the_variable(tmp_path):
@@ -335,7 +335,7 @@ def test_the_marker_is_no_path():
 
 def _env_file(tmp_path: Path, text: str, name: str = ".env") -> Path:
     path = tmp_path / name
-    path.write_text(text, encoding = "utf-8")
+    path.write_text(text, encoding = "utf-8", newline = "")         # the line ends as written, on Windows too
     return path
 
 
@@ -534,3 +534,211 @@ def test_a_file_variable_in_an_env_file(tmp_path):
     env_file.write_text(f"APP_NAME=svc\nAPP_DB__PASSWORD_FILE={_secret(tmp_path, 'pw', 'filed')}\n")
     service = _Service.load([], env_prefix = "APP_", env = {}, env_file = env_file)
     assert service.db.password.get_secret_value() == "filed"
+
+
+# ── several .env files, and env_file on the class ───────────────────────────
+
+def test_several_env_files_are_read_in_order_and_a_later_one_wins(tmp_path):
+    (base,) = _files(tmp_path, base = BASE)
+    shared = _env_file(tmp_path, "APP_DEBUG=1\nAPP_DB__PORT=81\n")
+    local = _env_file(tmp_path, "# mine\nAPP_DB__PORT=82\n", ".env.local")
+    app = App.load(base, env_prefix = "APP_", env = {}, env_file = [shared, optional(local), optional(tmp_path / "absent")])
+    assert app.debug is True and app.db.port == 82
+    assert sources_of(app)["db.port"] == f"{local}:2" and sources_of(app)["debug"] == f"{shared}:1"
+    assert App.load(base, env_prefix = "APP_", env = {"APP_DB__PORT": "83"}, env_file = (shared, local)).db.port == 83
+
+
+def test_a_problem_names_the_env_file_its_value_came_from(tmp_path):
+    (base,) = _files(tmp_path, base = BASE)
+    shared = _env_file(tmp_path, "APP_DB__PORT=81\n")
+    local = _env_file(tmp_path, "\n\nAPP_DB__PORT=not a port\n", ".env.local")
+    with pytest.raises(ConfigError) as caught:
+        App.load(base, env_prefix = "APP_", env = {}, env_file = [shared, local])
+    assert caught.value.files == (str(base), str(shared), str(local))
+    assert f"    {local}:3: db.port: " in str(caught.value)
+
+
+def test_each_env_file_of_a_list_must_be_there_unless_optional(tmp_path):
+    (base,) = _files(tmp_path, base = BASE)
+    with pytest.raises(FileNotFoundError):
+        App.load(base, env_prefix = "APP_", env = {}, env_file = [optional(tmp_path / ".env"), tmp_path / ".env.local"])
+    with pytest.raises(TypeError, match = "env_file must be a path or a list of paths, got 5 in the list"):
+        App.load(base, env_prefix = "APP_", env = {}, env_file = [tmp_path / ".env", 5])     # type: ignore[list-item]
+
+
+def test_env_file_on_the_class_is_read_inherited_and_the_calls_wins(tmp_path):
+    shared = _env_file(tmp_path, "SHOP_NAME=from shared\n")
+    local = _env_file(tmp_path, "SHOP_NAME=from local\n", ".env.local")
+
+    class Shop(Config, env_prefix = "SHOP_", env_file = [shared, optional(tmp_path / "absent")]):
+        name: str = "n"
+
+    class Branch(Shop):
+        city: str = "c"
+
+    class Other(Shop, env_file = local):
+        pass
+
+    assert Shop.load([], env = {}).name == "from shared" and Branch.load([], env = {}).name == "from shared"
+    assert Other.load([], env = {}).name == "from local"
+    assert Shop.load([], env = {}, env_file = local).name == "from local"
+    assert Shop.load([], env = {"SHOP_NAME": "from env"}).name == "from env"
+
+
+def test_env_file_on_the_class_needs_a_prefix_and_a_path():
+    with pytest.raises(TypeError, match = "env_file is read with an env_prefix"):
+        class NoPrefix(Config, env_file = ".env"):
+            name: str = "n"
+    with pytest.raises(TypeError, match = "env_file must be a path or a list of paths, got 5"):
+        class NoPath(Config, env_prefix = "A_", env_file = 5):      # type: ignore[call-arg]
+            name: str = "n"
+
+
+# ── secrets_dir: one file per key ───────────────────────────────────────────
+
+def _secrets(tmp_path: Path, **files: str) -> Path:
+    directory = tmp_path / "secrets"
+    directory.mkdir(exist_ok = True)
+    for name, text in files.items():
+        (directory / name).write_text(text, encoding = "utf-8")
+    return directory
+
+
+def test_a_secrets_dir_gives_each_field_the_text_of_its_file(tmp_path):
+    directory = _secrets(tmp_path, db__password = "hunter2\n", DB__HOSTS = "a, b\n", token = "t0ken", README = "not a key",
+                         db = "a section: ignored", nope__x = "ignored")
+    (directory / "..data").mkdir()                                  # what Kubernetes keeps there too
+    service = _Service.load([], secrets_dir = directory, overrides = {"name": "svc"})
+    assert service.db.password.get_secret_value() == "hunter2" and service.db.hosts == ["a", "b"]
+    assert service.token.get_secret_value() == "t0ken"
+    assert sources_of(service)["db.password"] == str(directory / "db__password")
+    assert sources_of(service)["db.hosts"] == str(directory / "DB__HOSTS")
+
+
+def test_a_secrets_dir_is_over_the_files_and_under_the_env_file_and_the_environment(tmp_path):
+    (base,) = _files(tmp_path, base = {**BASE, "debug": False, "db": {"host": "h", "port": 1}})
+    directory = _secrets(tmp_path, debug = "true", db__port = "2", name = "from secrets")
+    env_file = _env_file(tmp_path, "APP_DB__PORT=3\n")
+    app = App.load(base, secrets_dir = directory, env_prefix = "APP_", env_file = env_file, env = {"APP_NAME": "from env"})
+    assert (app.debug, app.db.port, app.name) == (True, 3, "from env")
+
+
+def test_a_problem_from_a_secrets_dir_names_the_file_and_never_shows_a_secret(tmp_path):
+    class Limits(Config):
+        size: int
+        key: Annotated[SecretStr, "x"] = SecretStr("k")
+
+    directory = _secrets(tmp_path, size = "big", key = "s3cret-value")
+    with pytest.raises(ConfigError) as caught:
+        Limits.load([], secrets_dir = directory)
+    assert [e["loc"] for e in caught.value.errors()] == [[str(directory / "size"), "size"]]
+    assert f"{directory / 'size'}: size:" in str(caught.value)
+    assert "s3cret-value" not in str(caught.value) and "s3cret-value" not in caught.value.json()
+
+
+def test_a_secrets_dir_must_be_there_unless_optional(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        _Service.load([], secrets_dir = tmp_path / "absent", overrides = {"name": "svc"})
+    with pytest.raises(NotADirectoryError):
+        _Service.load([], secrets_dir = _secret(tmp_path, "plain", "x"), overrides = {"name": "svc"})
+    with pytest.raises(ConfigError, match = "db: missing key"):
+        _Service.load([], secrets_dir = optional(tmp_path / "absent"), overrides = {"name": "svc"})
+    with pytest.raises(TypeError, match = "secrets_dir must be a path"):
+        _Service.load([], secrets_dir = 5)                          # type: ignore[arg-type]
+
+
+def test_a_file_of_a_secrets_dir_that_cant_be_read_is_named_without_its_text(tmp_path):
+    directory = _secrets(tmp_path, db__password = "")
+    (directory / "db__password").write_bytes(b"\xff\xfesecret")
+    with pytest.raises(ValueError, match = "the file is not UTF-8 text") as caught:
+        _Service.load([], secrets_dir = directory, overrides = {"name": "svc"})
+    assert str(directory / "db__password") in str(caught.value) and "secret" not in str(caught.value).replace("secrets", "")
+    (directory / "db__password").unlink()
+    (directory / "db__password").mkdir()
+    with pytest.raises(IsADirectoryError, match = "a directory where the file of db.password was expected"):
+        _Service.load([], secrets_dir = directory, overrides = {"name": "svc"})
+
+
+def test_two_files_of_a_secrets_dir_that_name_one_field_are_refused(tmp_path):
+    (tmp_path / "case").write_text("")
+    if (tmp_path / "CASE").exists():
+        pytest.skip("a file system that ignores case (Windows, macOS) can't hold the two files")
+    directory = _secrets(tmp_path, db__password = "a", DB__PASSWORD = "b")
+    with pytest.raises(ValueError, match = "both give db.password") as caught:
+        _Service.load([], secrets_dir = directory, overrides = {"name": "svc"})
+    assert "'a'" not in str(caught.value) and "'b'" not in str(caught.value)
+
+
+def test_secrets_dir_on_the_class_is_read_inherited_and_the_calls_wins(tmp_path):
+    first = _secrets(tmp_path, name = "from the class")
+    second = tmp_path / "second"
+    second.mkdir()
+    (second / "name").write_text("from the call")
+
+    class Vault(Config, secrets_dir = first):
+        name: str = "n"
+
+    class Below(Vault):
+        pass
+
+    class Optional_(Config, secrets_dir = optional(tmp_path / "absent")):
+        name: str = "n"
+
+    assert Vault.load([]).name == "from the class" and Below.load([]).name == "from the class"
+    assert Vault.load([], secrets_dir = second).name == "from the call"
+    assert Optional_.load([]).name == "n"
+    with pytest.raises(TypeError, match = "secrets_dir must be a path"):
+        class Wrong(Config, secrets_dir = 5):                       # type: ignore[call-arg]
+            name: str = "n"
+
+
+# ── no secret in an exception's chain (the review of 2026-12-20) ────────────
+
+def _chain(error: BaseException) -> list[BaseException]:
+    """`error` and every exception it holds as its `__context__` or `__cause__`, each once."""
+    found: list[BaseException] = []
+    todo: list[BaseException | None] = [error]
+    while todo:
+        one = todo.pop()
+        if one is None or any(one is seen for seen in found):
+            continue
+        found.append(one)
+        todo += [one.__context__, one.__cause__]
+    return found
+
+
+def _assert_nowhere(error: BaseException, secret: str, raw: bytes) -> None:
+    for one in _chain(error):
+        said = [repr(one), str(one), repr(one.args), repr(vars(one)), repr(getattr(one, "doc", None)),
+                repr(getattr(one, "object", None))]
+        for text in said:
+            assert secret not in text, f"{type(one).__name__} in the chain holds the secret: {text}"
+        held = getattr(one, "object", None)                         # a UnicodeDecodeError's bytes
+        assert not (isinstance(held, (bytes, bytearray)) and raw in held)
+
+
+class _Tokens(Config):
+    tokens: list[SecretStr] = field(default_factory = list)
+    password: SecretStr | None = None
+
+
+def test_a_secrets_file_that_starts_as_json_and_isnt_leaves_its_text_out_of_the_chain(tmp_path):
+    directory = _secrets(tmp_path, tokens = "[hunter2SECRET")
+    with pytest.raises(ValueError) as caught:
+        _Tokens.load([], secrets_dir = directory)
+    _assert_nowhere(caught.value, "hunter2SECRET", b"hunter2SECRET")
+
+
+def test_a_variable_that_starts_as_json_and_isnt_leaves_its_text_out_of_the_chain():
+    with pytest.raises(ValueError) as caught:
+        _Tokens.load([], env_prefix = "APP_", env = {"APP_TOKENS": "[hunter2SECRET"})
+    _assert_nowhere(caught.value, "hunter2SECRET", b"hunter2SECRET")
+
+
+def test_a_secrets_file_that_isnt_utf8_leaves_its_bytes_out_of_the_chain(tmp_path):
+    directory = tmp_path / "secrets"
+    directory.mkdir()
+    (directory / "password").write_bytes(b"\xffhunter2SECRET")
+    with pytest.raises(ValueError, match = "UTF-8") as caught:
+        _Tokens.load([], secrets_dir = directory)
+    _assert_nowhere(caught.value, "hunter2SECRET", b"hunter2SECRET")

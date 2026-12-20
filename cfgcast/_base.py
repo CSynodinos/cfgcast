@@ -21,9 +21,9 @@ How it works:
     `enforced.dataclass(cls, kw_only = True, frozen = ..., coerce = True, deep = True)`. Without
     slots the standard `dataclasses` changes a class in place and returns it: the class the
     statement binds is the class that was written, so `isinstance` and pickling just work.
-3. The options are stored on the class (`__cfg_options__`: `strict`, `frozen`, `env_prefix`, `keys`), and the
-    fields that are sections on `__cfg_sections__`. A class with `__cfg_options__` of its own is a configuration.
-    `strict`, `env_prefix` and `keys` are inherited unless a class says its own; `frozen` is said by each class
+3. The options are stored on the class (`__cfg_options__`: `strict`, `frozen`, `env_prefix`, `keys`, `env_file`,
+    `secrets_dir`), and the fields that are sections on `__cfg_sections__`. A class with `__cfg_options__` of its own
+    is a configuration. All but `frozen` are inherited unless a class says its own; `frozen` is said by each class
     (checkers read it from the class statement, and dataclasses refuse a frozen class below one that isn't).
 4. `load` and `from_dict` are the members every configuration has, inherited from `Config`: a checker
     sees them, and knows they give the class they are called on. `to_dict`, `to_text`, `write` and the
@@ -33,16 +33,18 @@ A field whose type is another configuration is a nested section / table: the bui
 makes it from the sub-dictionary. enforced checks the leaves; it does not turn a dict into a class.
 """
 from ._errors import ConfigError, FrozenConfigError, _where
-from ._sources import OptionalFile, loaded_from
+from ._sources import OptionalFile, files_of, loaded_from
 from ._readers import CONFIG_READERS, CfgType, RawConfigData
-from ._writers import TEXTS, WRITERS, plain_json
-from ._template import save_template
+from ._writers import TEXTS, WRITERS, plain_json, refuse_lost
+from ._template import save_template, template_text as _template_text
 from ._hints import (
     KEY_STYLES,
     METADATA,
+    KeyStyle,
     OPTIONS_ATTR,
     Options,
     key_of,
+    said,
     section_of,
     )
 from typing import (
@@ -171,7 +173,9 @@ class _Options(TypedDict, total = False):
     strict: bool
     frozen: bool
     env_prefix: str | None
-    keys: Literal["kebab-case"] | None
+    keys: KeyStyle | None
+    env_file: File | Sequence[File] | None
+    secrets_dir: File | None
 
 
 @dataclass_transform(
@@ -213,9 +217,15 @@ class Config:
         * `env_prefix` (str | None): read environment variables with this prefix over the files whenever this
             class is loaded, as `load(..., env_prefix = ...)` does; that argument wins over this one. Only
             the class that is loaded counts, not a section's. `from_dict` reads none. Defaults to `None`.
-        * `keys` ("kebab-case" | None): how a field's name is written in a file. `"kebab-case"`: `max_size` is
-            the key `max-size` (and `class_` is `class`), in this class only: a section says its own. A
-            field's own `field(key = ...)` wins. Attributes keep their Python names. Defaults to `None`.
+        * `keys` ("kebab-case" | Callable[[str], str] | None): how a field's name is written in a file. `"kebab-case"`:
+            `max_size` is the key `max-size` (and `class_` is `class`), in this class only: a section says its own.
+            A function takes the field's name and gives its key (`keys = str.upper`); what it gives is checked at the
+            class statement (text that isn't empty, one key per field). A field's own `field(key = ...)` wins.
+            Attributes keep their Python names. Defaults to `None`.
+        * `env_file` (path | list of paths | None): the `.env` file(s) of every load of this class, as
+            `load(..., env_file = ...)` reads them; that argument wins over this one. Needs an `env_prefix`.
+        * `secrets_dir` (path | None): the directory of secret files of every load of this class, as
+            `load(..., secrets_dir = ...)` reads it; that argument wins over this one.
 
     ```python
     # Non strict, non frozen configuration class that reads environment variables with the prefix "APP_" and uses kebab-case keys.
@@ -223,7 +233,7 @@ class Config:
         ...
     ```
 
-    `strict`, `env_prefix` and `keys` are inherited: a class below `App` has them unless it says its own.
+    `strict`, `env_prefix`, `keys`, `env_file` and `secrets_dir` are inherited: a class below `App` has them unless it says its own.
     `coerce` and `deep` are always on and are not options: `"8080"` is read as `8080` for an `int`, and
     `list[Port]` has every item checked.
 
@@ -232,7 +242,7 @@ class Config:
     `Config` itself is no configuration: it has no fields, and can't be loaded.
 
     """
-    __cfg_options__: ClassVar[Options]      # strict, frozen, env_prefix, keys
+    __cfg_options__: ClassVar[Options]      # strict, frozen, env_prefix, keys, env_file, secrets_dir
     #* field name -> the nested configuration class, or list[it] / tuple[it, ...] / dict[str, it]
     __cfg_sections__: ClassVar[dict[str, Any]]
 
@@ -249,8 +259,10 @@ class Config:
         *,
         env_prefix: str | None = None,
         env: Mapping[str, str] | None = None,
-        env_file: File | None = None,
+        env_file: File | Sequence[File] | None = None,
+        secrets_dir: File | None = None,
         section: str | Sequence[str] | None = None,
+        section_files: Mapping[str, str | os.PathLike[str] | Sequence[File]] | None = None,
         overrides: Mapping[str, Any] | None = None
         ) -> Self:
         """
@@ -273,12 +285,28 @@ class Config:
             env: the variables, `os.environ` if not given (a test or a workflow hands its own; `{}` reads none).
             env_file: a `.env` file of `KEY=VALUE` lines, read with the prefix like the environment, over
                 the files and under the environment (a variable of the process wins). `optional(".env")`
-                for one that may be absent. A problem names the file and the line.
+                for one that may be absent. A problem names the file and the line. A list of them is read
+                in order, a later file winning: `[".env", optional(".env.local")]`. Not given, the class's
+                `env_file` is used, if it has one.
+            secrets_dir: a directory of files named after keys, each holding a value: `password` is the
+                top-level key, `db__password` is `db.password` (`__` between levels, case ignored, as for a
+                variable without its prefix). The text of a file is the value, one line break at its end taken
+                off. A file that names no field is ignored. Over the files, under `env_file`. A problem names
+                the file, never its text. The directory must be there, unless it is `optional("/run/secrets")`.
+                Not given, the class's `secrets_dir` is used, if it has one.
             section: the part of each file that holds the configuration, where a file holds more:
                 `App.load("pyproject.toml", section = "tool.myapp")` reads the table `[tool.myapp]`. Dots
                 between levels, or a list of keys (`["tool", "my.app"]`) where a key has a dot. It holds for
                 every file of a list (not for variables, which name the schema's own keys). A file without the
                 section is a problem, as a missing key is. A problem's `loc` is the whole path in the file.
+            section_files: a list or a dictionary of sections read one file per item: `{"servers": "servers/*.toml"}`
+                fills `servers: list[Server]` with one `Server` per file the glob matches (sorted by name), or
+                from a list of files (`optional` allowed). The key is a key path (`"cluster.servers"`) to a field
+                of `list[X]`, `tuple[X, ...]` or `dict[str, X]` (X a section); for a dictionary, a file's name
+                without its suffix is the item's key. Each file is read whole, in its own format. It replaces
+                that key's value from `file`, under `secrets_dir` and what is over it. A glob that matches
+                nothing is an empty list; a path without a wildcard is one file, which must be there. A problem
+                names the item's file.
             overrides: values over every file and variable, for this load: what a command line says
                 (`App.load("app.toml", overrides = {"db": {"port": 9090}})`). Nested keys as nested
                 dictionaries; `parse_overrides` makes them from `db.port=9090` texts. Checked like
@@ -295,7 +323,9 @@ class Config:
             env_prefix = env_prefix,
             env = env,
             env_file = env_file,
+            secrets_dir = secrets_dir,
             section = section,
+            section_files = section_files,
             overrides = overrides
             )
 
@@ -400,6 +430,7 @@ def to_text(obj: object, cfg_type: CfgType = "json", *, reveal_secrets: bool = F
         raise TypeError(f"to_text: reveal_secrets must be True or False, got {reveal_secrets!r}")
     if cfg_type not in TEXTS:
         raise ValueError(f"Unsupported configuration type: {cfg_type!r} (one of {', '.join(TEXTS)})")
+    refuse_lost(obj, cfg_type)                                     # what only the schema tells the file would lose
     return TEXTS[cfg_type](_as_dict(obj), mask = not reveal_secrets)
 
 
@@ -416,7 +447,9 @@ def write(obj: object, file: str | os.PathLike[str], cfg_type: CfgType | Literal
     """
     if isinstance(obj, type) or not is_config(obj):
         raise TypeError(f"write takes a configuration (an instance of a class below Config), got {obj!r}")
-    WRITERS[_format_of(file, cfg_type)](file, _as_dict(obj))
+    found = _format_of(file, cfg_type)
+    refuse_lost(obj, found)                                         # what only the schema tells the file would lose
+    WRITERS[found](file, _as_dict(obj))
     return
 
 
@@ -445,8 +478,20 @@ def write_template(
         raise TypeError(f"write_template takes a configuration class (a class below Config), got {schema!r}")
     if type(overwrite) is not bool:
         raise TypeError(f"write_template: overwrite must be True or False, got {overwrite!r}")
-    save_template(schema, file, _format_of(file, cfg_type), overwrite)
+    save_template(template_text(schema, _format_of(file, cfg_type)), file, overwrite)    # the text in full first: a refusal writes nothing
     return
+
+
+def template_text(schema: type, cfg_type: CfgType = "toml") -> str:
+    """
+    The template of `schema` as text: what `write_template` would write to a file, as `to_text` is to `write`
+    (for a `--print-template` option, a test, or a page of documentation). TOML, YAML or ini; JSON is refused
+    (`ValueError`): it has no comments, and a template needs them. As in a file, a secret's default is never in it:
+    `print(template_text(App, "yaml"))`.
+    """
+    if not isinstance(schema, type) or not is_config(schema):
+        raise TypeError(f"template_text takes a configuration class (a class below Config), got {schema!r}")
+    return _template_text(schema, cfg_type)
 
 
 def _as_dict(obj: Any) -> dict[str, Any]:
@@ -535,14 +580,25 @@ def _make_config(cls: type, given: dict[str, Any]) -> None:
         frozen = given.get("frozen", True),
         env_prefix = given.get("env_prefix", above.env_prefix),
         keys = given.get("keys", above.keys),
+        env_file = given.get("env_file", above.env_file),
+        secrets_dir = given.get("secrets_dir", above.secrets_dir),
         )
     for name in ("strict", "frozen"):
         if type(getattr(options, name)) is not bool:
             raise TypeError(f"{cls.__qualname__}: {name} must be True or False, got {getattr(options, name)!r}")
     if options.env_prefix is not None and not isinstance(options.env_prefix, str):
         raise TypeError(f"{cls.__qualname__}: env_prefix must be text (or None for no environment variables), got {options.env_prefix!r}")
-    if options.keys is not None and options.keys not in KEY_STYLES:
-        raise TypeError(f"{cls.__qualname__}: keys must be None or one of {', '.join(map(repr, KEY_STYLES))}, got {options.keys!r}")
+    if options.env_file is not None:
+        files_of(options.env_file, f"{cls.__qualname__}: env_file")    # a TypeError for what is no path
+        if options.env_prefix is None:
+            raise TypeError(f"{cls.__qualname__}: env_file is read with an env_prefix: say env_prefix too (env_prefix = \"\" takes every variable that names a field), or env_file = None")
+    if options.secrets_dir is not None and not isinstance(options.secrets_dir, (str, os.PathLike, OptionalFile)):
+        raise TypeError(f"{cls.__qualname__}: secrets_dir must be a path (or optional(path)), got {options.secrets_dir!r}")
+    if options.keys is not None and not callable(options.keys) and options.keys not in KEY_STYLES:
+        raise TypeError(
+            f"{cls.__qualname__}: keys must be None, one of {', '.join(map(repr, KEY_STYLES))} "
+            f"or a function of a field's name (str -> str), got {options.keys!r}"
+            )
     for name in _CONFIG_MEMBERS:
         if name in _annotated_names(cls):
             raise TypeError(f"{cls.__qualname__}.{name}: the name is taken by what every configuration has ({', '.join(_CONFIG_MEMBERS)}); choose another")
@@ -575,12 +631,30 @@ def _make_config(cls: type, given: dict[str, Any]) -> None:
     for field_ in fields(cls):                                      # type: ignore[arg-type]  # a dataclass now
         if not field_.init:
             continue
-        key = key_of(cls, field_)
+        key = _checked_key(cls, field_)
         if key in taken:
             raise TypeError(f"{cls.__qualname__}: the fields {taken[key]} and {field_.name} have the same key {key!r}")
         taken[key] = field_.name
 
     return
+
+
+def _checked_key(cls: type, field_: Field[Any]) -> str:
+    """
+    The key of a field, where the class's `keys` is a function: what it gives must be text that isn't empty, else a
+    `TypeError` that names the class and the field (a field's own `field(key = ...)` doesn't ask it).
+    """
+    style = vars(cls)[OPTIONS_ATTR].keys
+    if not callable(style) or said(field_, "key"):
+        return key_of(cls, field_)
+    name = getattr(style, "__qualname__", repr(style))
+    try:
+        key: Any = key_of(cls, field_)
+    except Exception as error:
+        raise TypeError(f"{cls.__qualname__}.{field_.name}: keys = {name} failed on it ({type(error).__name__}: {error})") from error
+    if not isinstance(key, str) or not key.strip():
+        raise TypeError(f"{cls.__qualname__}.{field_.name}: keys = {name} must give text that isn't empty, got {key!r}")
+    return key
 
 
 def _say_frozen(cls: type) -> None:

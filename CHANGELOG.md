@@ -4,6 +4,83 @@ All notable changes to cfgcast. The format follows [Keep a Changelog](https://ke
 the project uses [semantic versioning](https://semver.org/) (before 1.0, a minor or patch release may still change
 the API; such changes are listed under **Changed** and marked **breaking**).
 
+## [0.2.0] - 2026-12-20
+
+Requires enforced 0.5.1 or later.
+
+### Added
+
+- **"Did you mean?" for an unknown key.** A field's Python name where the file must have another key gives that
+  key (`the key of this field is 'max-size'`); a near miss of a key of the same level gives that key
+  (`db.prot: key not in the schema (did you mean 'port'?)`). It is in the problem's `ctx["suggestion"]` and in the
+  `ConfigWarning` of `strict = False`; it names keys only, never values.
+- **`keys` takes a function** of a field's name (`class App(Config, keys = str.upper)`), besides `"kebab-case"`,
+  inherited like it. A result that isn't text, is empty, or raises is a `TypeError` at the class statement naming
+  the field.
+- **`template_text(App, "toml")`**: the template `write_template` would write, as text (as `to_text` is to
+  `write`), with the same refusals.
+- **Several `.env` files**: `env_file = [".env", optional(".env.local")]`, read in order, a later one winning, each
+  named in messages and `sources_of`. **`env_file` is a class keyword too**, inherited, the call's argument winning.
+- **`secrets_dir`**: a directory of files named after keys (`db__password` is `db.password`), each file's text the
+  value, over the files and under `.env` and the environment; a load argument and a class keyword,
+  `optional(...)` for one that may be absent. Problems and errors name the file, never its text.
+- **`section_files`**: a list, tuple or dictionary of sections read one file per item
+  (`App.load("fleet.toml", section_files = {"servers": "servers/*.toml"})`), from a glob (sorted) or a list of
+  files, each item in its own format (a dictionary's key is the file's stem). A problem and `sources_of` name the
+  item's file and line.
+
+### Changed
+
+- **The order of the layers** is now: files < `section_files` < `secrets_dir` < `env_file`s < the environment <
+  `overrides`.
+- **After a write the directory is fsynced too** (POSIX), so a replaced file survives a power cut; a failure there
+  doesn't undo the write.
+- The `TypeError` for a `keys` style that doesn't exist names the function form too; the one for `env_file` says
+  "a path or a list of paths". `env_file` as a class keyword without an `env_prefix` is a `TypeError`.
+- **enforced 0.5.1** or later is required (it was 0.2.0).
+- **The README is short**, as kremy's is: each topic in full is a page of the
+  [documentation site](https://csynodinos.github.io/cfgcast/) (a schema, loading, when something is wrong, writing
+  files and templates, format details), and the examples of the README and of every page are run by the tests.
+- Tests: fuzz tests (Hypothesis) and a soak test, run small in every `pytest` and hard with
+  `pytest -m "fuzz or soak" --fuzz deep --soak 5000`; a test workflow on GitHub Actions (Linux and Windows, 3.13,
+  3.14 and 3.15 as a pre-release, free-threaded 3.14t, a run without the extras, coverage, mypy, the build, the
+  site; the fuzz and soak tests hard at every push, and for hours weekly).
+
+### Fixed
+
+Found by the new fuzz tests.
+
+- **A secret could be shown** (two ways, both closed):
+  - an ini file that doesn't parse: configparser's error echoed the line, so a secret written without its `=` was
+    shown. It is now a `ValueError` naming the file and the line, never its text
+    (`app.ini:3: not a key = value line, a [section] header or a comment`). **It was a `configparser.Error`**: a
+    bad ini file is a `ValueError` now, as a bad JSON or TOML file is.
+  - a `ConfigError` of a direct construction or assignment (`Vault(token = ["..."])`) held the value in
+    `error.problems` and in its pickle. A problem of a secret field has `**********` as its value now.
+- The `ValueError` for a variable (or a `_FILE`'s file) that starts as JSON and isn't, or isn't UTF-8, no longer
+  holds the text in its `__context__` (the decode error's `doc` / `object`).
+- `JSONDecodeError` / `TOMLDecodeError` from `load` no longer carry the file's text in `doc` (a pickled error held
+  it); the line and column are kept.
+- A file nested deeper than its parser goes (YAML and TOML at about 500 levels) is a `ValueError`
+  (`app.toml: nested too deeply to be read`), not a `RecursionError`; the same for JSON in a variable or an override,
+  and two deep files are layered without one.
+- `write` / `to_text` refuse up front, naming the key, what TOML or ini would lose: a `None` whose field has no
+  default or another one (the file then said "missing", or loaded the default), a `None` in a dictionary, a list of sections in ini even
+  when empty (it was written `servers =`, which loading refused), and a key of a dictionary of sections with a line
+  break in ini (it went into the `[section]` header, and the file didn't parse).
+- TOML: a section whose every value is `None` is written as an empty table (`[db]`); its header was left out, and
+  loading said the section was missing.
+- Templates: the placeholder of a required `date`, `datetime`, `time`, `Decimal` or `UUID` (also in a union, a list
+  or a dictionary) was `""`, which doesn't load once the `#` is taken off; it is a value of its type now
+  (`1970-01-01`, `00:00:00`, `"0"`, the zero UUID). A dictionary to fill in is a section (`#[names]`) in ini and
+  TOML; in YAML an empty dictionary default is `names: {}` (it was null, and the template didn't load as written),
+  and the example item of a section with no keys is `- {}`.
+- ini: a dictionary of lists (`dict[str, list[str]]`) is read back (`k = x, y` in its section is split); it was
+  written but loaded as text.
+- Templates: a `doc` with a character that isn't printable (a control character) is escaped in its comment
+  (`# x\x08`); TOML and YAML refused the comment, and the template didn't load.
+- The test suite passes without PyYAML (six tests skip their YAML part).
+
 ## [0.1.1] - 2026-11-27
 
 ### Changed
@@ -57,5 +134,6 @@ The first release. Requires Python 3.13 or later and enforced 0.2.0.
 - **Coloured messages** on a terminal (clitint), switched off with `CLITINT_COLOURS_OFF=1`, `NO_COLOR` or
   `turn_colours_off()`.
 
+[0.2.0]: https://github.com/CSynodinos/cfgcast/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/CSynodinos/cfgcast/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/CSynodinos/cfgcast/releases/tag/v0.1.0

@@ -1,0 +1,7 @@
+{
+  "host": "db-1.internal",
+  "port": 5432,
+  "workers": 8,
+  "open_ports": [5432],
+  "tls": {"enabled": true, "cert_path": "/etc/ssl/db-1.pem", "key_path": "/etc/ssl/db-1.key"}
+}

@@ -1,7 +1,6 @@
 """The readers: a file in, a plain dictionary out (`_readers`)."""
 from dataclasses import field
 from pathlib import Path
-import configparser
 import json
 import tomllib
 
@@ -37,8 +36,54 @@ def test_invalid_files_raise_what_the_parser_raises(tmp_path):
         read_json(_file(tmp_path, "x.json", "{nope"))
     with pytest.raises(tomllib.TOMLDecodeError):
         read_toml(_file(tmp_path, "x.toml", "a = "))
-    with pytest.raises(configparser.Error):
-        read_ini(_file(tmp_path, "x.ini", "no section here = 1\n"))
+
+
+def test_a_parser_error_holds_no_text_of_the_file_but_its_place(tmp_path):
+    #* JSONDecodeError (and TOMLDecodeError from 3.14) keep the whole text as `doc`, which a pickle carries.
+    import pickle
+
+    with pytest.raises(json.JSONDecodeError) as caught:
+        read_json(_file(tmp_path, "x.json", '{"a": 1,\n "token": hunter2}'))
+    assert (caught.value.lineno, caught.value.colno) == (2, 11) and "hunter2" not in caught.value.doc
+    back = pickle.loads(pickle.dumps(caught.value))
+    assert (back.lineno, back.colno) == (2, 11) and b"hunter2" not in pickle.dumps(caught.value)
+    with pytest.raises(tomllib.TOMLDecodeError) as caught_toml:
+        read_toml(_file(tmp_path, "x.toml", "a = 1\ntoken = hunter2\n"))
+    assert "line 2, column 9" in str(caught_toml.value) and b"hunter2" not in pickle.dumps(caught_toml.value)
+
+
+@pytest.mark.parametrize(("text", "said"), [
+    ("no section here = 1\n", "x.ini:1: a line before the first [section] header (the top-level keys go under [DEFAULT])"),
+    ("[DEFAULT]\na = 1\nhunter2\nb = 2\n  \n[s]\nhunter2 again\n", "x.ini:3: not a key = value line, a [section] header or a comment (also line 7)"),
+    ("[DEFAULT]\nhunter2\n[s]\nhunter2\n[t]\nhunter2\n", "x.ini:2: not a key = value line, a [section] header or a comment (also lines 4, 6)"),
+    ("[s]\npassword = hunter2\npassword = hunter2\n", "x.ini:3: the key password is written twice in [s]"),
+    ("[s]\n[t]\n[s]\n", "x.ini:3: the section [s] is written twice"),
+    ])
+def test_an_ini_file_that_does_not_parse_is_a_value_error_that_never_shows_a_line(tmp_path, text, said):
+    #* configparser's own errors echo the line, and a line without its "=" may be a secret.
+    with pytest.raises(ValueError) as caught:
+        read_ini(_file(tmp_path, "x.ini", text))
+    assert type(caught.value) is ValueError and str(caught.value) == str(tmp_path / said)
+    assert caught.value.__context__ is None and "hunter2" not in repr(caught.value)
+
+
+@pytest.mark.parametrize(("cfg_type", "text"), [("json", "[" * 100_000), ("toml", "a = " + "[" * 1000 + "]" * 1000), ("yaml", "a: " + "[" * 1000 + "]" * 1000)])
+def test_a_file_nested_deeper_than_its_parser_goes_is_a_value_error(tmp_path, cfg_type, text):
+    if cfg_type == "yaml":
+        pytest.importorskip("yaml")
+    path = _file(tmp_path, f"x.{cfg_type}", text)
+    read = {"json": read_json, "toml": read_toml, "yaml": read_yaml}[cfg_type]
+    if cfg_type == "json":
+        #* How deep JSON's C parser goes depends on the machine's stack (a CI runner reads 100 000 levels): read, or the ValueError.
+        try:
+            read(path)
+        except ValueError as error:
+            #* Ours where the stack gives out, else the parser's own (the text never closes its brackets).
+            assert str(error) == f"{path}: nested too deeply to be read" or type(error).__name__ == "JSONDecodeError", error
+        return
+    with pytest.raises(ValueError, match = "nested too deeply to be read") as caught:
+        read(path)
+    assert str(caught.value) == f"{path}: nested too deeply to be read"
 
 
 def test_files_are_utf8(tmp_path):
